@@ -152,4 +152,3 @@ if [[ "$(cat "$BACKUP/service-active.txt")" == "active" ]]; then
 fi
 
 echo "FILESYSTEM ROLLBACK COMPLETE"
-

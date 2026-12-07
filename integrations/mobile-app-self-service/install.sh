@@ -252,4 +252,3 @@ echo "FreeSWITCH was not restarted."
 echo
 echo "Configure credentials and pricing in:"
 echo "Advanced > Default Settings > mobile_apps"
-
