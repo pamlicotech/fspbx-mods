@@ -1,0 +1,741 @@
+diff --git a/app/Http/Controllers/MessageSettingsController.php b/app/Http/Controllers/MessageSettingsController.php
+index 13deb3c..a58eb05 100644
+--- a/app/Http/Controllers/MessageSettingsController.php
++++ b/app/Http/Controllers/MessageSettingsController.php
+@@ -86,6 +86,22 @@ class MessageSettingsController extends Controller
+ 
+                 $item->allowed_extension_uuids = app(MessageParticipantService::class)->assigned($item)->pluck('extension_uuid')->all();
+ 
++                if (
++                    $item->carrier === '14ip'
++                    && MessageSettingsAccess::canManage($item->domain_uuid)
++                ) {
++                    $routes['fourteenip_webhook'] = route(
++                        'messages.settings.14ip.webhook',
++                        ['setting' => $itemUuid]
++                    );
++
++                    $routes['fourteenip_profiles'] = route(
++                        'messages.settings.14ip.profiles',
++                        ['setting' => $itemUuid]
++                    );
++                }
++
++
+ 
+                 $routes = array_merge($routes, [
+                     'update_route' => route('messages.settings.update', ['setting' => $itemUuid]),
+@@ -97,6 +113,7 @@ class MessageSettingsController extends Controller
+                 ['value' => 'apidaze', 'label' => 'Apidaze'],
+                 ['value' => 'bandwidth', 'label' => 'Bandwidth'],
+                 ['value' => 'bulkvs', 'label' => 'BulkVS'],
++                ['value' => '14ip', 'label' => '14IP'],
+                 ['value' => 'clicksend', 'label' => 'ClickSend'],
+                 ['value' => 'thinq', 'label' => 'Commio (ThinQ)'],
+                 ['value' => 'fibernetics', 'label' => 'Fibernetics'],
+@@ -443,6 +460,60 @@ class MessageSettingsController extends Controller
+             'errors' => ['server' => [__('Failed to update selected items')]]
+         ], 500); // 500 Internal Server Error for any other errors
+     }
++
++    public function fourteenIpWebhook(
++        \Illuminate\Http\Request $request,
++        MessageSetting $setting
++    ) {
++        abort_unless(
++            MessageSettingsAccess::canManage($setting->domain_uuid),
++            403
++        );
++
++        $data = $request->validate([
++            'action' => 'required|in:show,generate,rotate',
++        ]);
++
++        return \Illuminate\Support\Facades\DB::transaction(
++            function () use ($setting, $data) {
++                $item = MessageSetting::whereKey($setting->getKey())
++                    ->lockForUpdate()
++                    ->firstOrFail();
++
++                abort_unless(
++                    MessageSettingsAccess::canManage($item->domain_uuid),
++                    403
++                );
++
++                abort_unless($item->carrier === '14ip', 422);
++
++                if (
++                    $data['action'] === 'rotate'
++                    || (
++                        $data['action'] === 'generate'
++                        && empty($item->webhook_token)
++                    )
++                ) {
++                    $item->webhook_token = bin2hex(random_bytes(32));
++                    $item->webhook_token_updated_at = now();
++                    $item->save();
++                }
++
++                $url = $item->webhook_token
++                    ? rtrim(config('fourteenip.webhook_base_url'), '/')
++                        . '/webhook/14ip/sms?token='
++                        . $item->webhook_token
++                    : null;
++
++                return response()->json([
++                    'webhook_url' => $url,
++                    'configured' => $url !== null,
++                    'updated_at' => $item->webhook_token_updated_at,
++                ])->header('Cache-Control', 'no-store, private');
++            }
++        );
++    }
++
+     private function saveSetting(MessageSetting $setting, array $data): void
+     {
+         $hasMembers = array_key_exists('allowed_extension_uuids', $data);
+@@ -450,6 +521,31 @@ class MessageSettingsController extends Controller
+         unset($data['allowed_extension_uuids']);
+         $legacyAssignment = array_key_exists('chatplan_detail_data', $data);
+         $setting->fill($data);
++
++        // Require a new outbound assignment when a DID changes.
++        if (
++            $setting->isDirty('destination')
++            || $setting->isDirty('carrier')
++            || $setting->isDirty('domain_uuid')
++        ) {
++            $setting->fourteenip_profile_uuid = null;
++        }
++
++        // Manage individual 14IP webhook credentials.
++        if ($setting->carrier === '14ip') {
++            if (
++                empty($setting->webhook_token)
++                || $setting->isDirty('destination')
++                || $setting->isDirty('carrier')
++            ) {
++                $setting->webhook_token = bin2hex(random_bytes(32));
++                $setting->webhook_token_updated_at = now();
++            }
++        } elseif ($setting->isDirty('carrier')) {
++            $setting->webhook_token = null;
++            $setting->webhook_token_updated_at = null;
++        }
++
+         $setting->save();
+         if (!$hasMembers && $legacyAssignment) {
+             $members = Extensions::where('domain_uuid', $setting->domain_uuid)
+diff --git a/app/Http/Middleware/VerifyCsrfToken.php b/app/Http/Middleware/VerifyCsrfToken.php
+index 6c9de4e..22feb3c 100644
+--- a/app/Http/Middleware/VerifyCsrfToken.php
++++ b/app/Http/Middleware/VerifyCsrfToken.php
+@@ -26,6 +26,7 @@ class VerifyCsrfToken extends Middleware
+         'webhook/assemblyai',
+         'webhook/apidaze/sms',
+         'webhook/bulkvs/sms',
++        'webhook/14ip/sms',
+         'webhook/voipms/sms',
+         'webhook/fibernetics/sms',
+         'webhook/twilio/sms'
+diff --git a/app/Models/MessageSetting.php b/app/Models/MessageSetting.php
+index 1539bb8..5ef3756 100644
+--- a/app/Models/MessageSetting.php
++++ b/app/Models/MessageSetting.php
+@@ -17,6 +17,14 @@ class MessageSetting extends Model
+     public $incrementing = false;
+     protected $keyType = 'string';
+ 
++    protected $hidden = ['webhook_token'];
++
++    protected $casts = [
++        'webhook_token' => 'encrypted',
++        'webhook_token_updated_at' => 'datetime',
++    ];
++
++
+     /**
+      * The attributes that are mass assignable.
+      *
+diff --git a/app/Models/SmsDestinations.php b/app/Models/SmsDestinations.php
+index 640bc41..133704a 100644
+--- a/app/Models/SmsDestinations.php
++++ b/app/Models/SmsDestinations.php
+@@ -17,6 +17,12 @@ class SmsDestinations extends Model
+     public $incrementing = false;
+     protected $keyType = 'string';
+ 
++    protected $casts = [
++        'webhook_token' => 'encrypted',
++        'webhook_token_updated_at' => 'datetime',
++    ];
++
++
+     /**
+      * The attributes that are mass assignable.
+      *
+@@ -37,6 +43,7 @@ class SmsDestinations extends Model
+      * @var array<int, string>
+      */
+     protected $hidden = [
++        'webhook_token',
+ 
+     ];
+ 
+diff --git a/app/Services/Messaging/InboundMessagePipeline.php b/app/Services/Messaging/InboundMessagePipeline.php
+index cd29636..e4d3182 100644
+--- a/app/Services/Messaging/InboundMessagePipeline.php
++++ b/app/Services/Messaging/InboundMessagePipeline.php
+@@ -47,6 +47,16 @@ class InboundMessagePipeline
+                     return $event->storedMedia[$route->destination] ?? [];
+                 }
+ 
++                if (
++                    $event->isMms
++                    && $parser instanceof \App\Services\Messaging\Providers\FourteenIpWebhookParser
++                ) {
++                    $parser->assertMmsRoute(
++                        $route->domainUuid,
++                        $route->destination
++                    );
++                }
++
+                 return $this->mediaIngestor->store(
+                     parser: $parser,
+                     provider: $event->provider,
+diff --git a/config/messaging.php b/config/messaging.php
+index 9c3c4e6..bb01871 100644
+--- a/config/messaging.php
++++ b/config/messaging.php
+@@ -4,6 +4,7 @@ return [
+     'webhook_debug' => env('MESSAGING_WEBHOOK_DEBUG', false),
+ 
+     'outbound_providers' => [
++        '14ip' => \App\Services\Messaging\Outbound\Providers\FourteenIpOutboundProvider::class,
+         'sinch' => \App\Services\Messaging\Outbound\Providers\SinchOutboundProvider::class,
+         'voxutel' => \App\Services\Messaging\Outbound\Providers\VoxutelOutboundProvider::class,
+         'bandwidth' => \App\Services\Messaging\Outbound\Providers\BandwidthOutboundProvider::class,
+diff --git a/config/webhook-client.php b/config/webhook-client.php
+index 269baf7..16919d5 100644
+--- a/config/webhook-client.php
++++ b/config/webhook-client.php
+@@ -2,6 +2,19 @@
+ 
+ return [
+     'configs' => [
++
++        [
++            'name' => 'fourteenip_messaging',
++            'signing_secret' => '',
++            'signature_header_name' => 'Signature',
++            'signature_validator' => \App\Http\Webhooks\SignatureValidators\FourteenIpSignatureValidator::class,
++            'webhook_profile' => \App\Http\Webhooks\WebhookProfiles\FourteenIpWebhookProfile::class,
++            'webhook_response' => \Spatie\WebhookClient\WebhookResponse\DefaultRespondsTo::class,
++            'webhook_model' => \App\Models\FourteenIpWebhookCall::class,
++            'store_headers' => [],
++            'process_webhook_job' => \App\Http\Webhooks\Jobs\ProcessFourteenIpWebhookJob::class,
++        ],
++
+         [
+             /*
+              * Voxutel's Message Broker uses the same payload format as Sinch,
+diff --git a/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue b/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue
+index 45ff576..0e0a513 100644
+--- a/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue
++++ b/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue
+@@ -100,6 +100,230 @@
+                                 </template>
+                             </Vueform>
+ 
++
++                            <div v-if="!loading && options?.routes?.fourteenip_profiles"
++                                class="mt-5 rounded-lg border border-gray-200 bg-gray-50 p-4">
++
++                                <h3 class="text-base font-semibold text-gray-900">
++                                    14IP Outbound Messaging
++                                </h3>
++
++                                <p class="mt-2 text-sm text-gray-600">
++                                    Assign an existing trunking profile or create
++                                    a new profile for this telephone number.
++                                    Changes here are saved separately.
++                                </p>
++
++                                <button type="button"
++                                    :disabled="profileBusy"
++                                    class="mt-3 rounded-md border bg-white px-3 py-2 text-sm"
++                                    @click="manageProfile('list')">
++                                    Load Trunking Profiles
++                                </button>
++
++                                <div v-if="profilesLoaded" class="mt-3">
++                                    <label class="block text-sm font-medium">
++                                        Trunking Profile
++                                    </label>
++
++                                    <select v-model="selectedProfile"
++                                        :disabled="profileBusy"
++                                        class="mt-1 block w-full rounded-md border-gray-300 text-sm">
++
++                                        <option value="">
++                                            No outbound profile
++                                        </option>
++
++                                        <option v-for="profile in profiles"
++                                            :key="profile.profile_uuid"
++                                            :value="profile.profile_uuid">
++
++                                            {{ profile.name }}
++                                            {{ profile.enabled ? '' : ' (Disabled)' }}
++
++                                        </option>
++                                    </select>
++
++                                    <p class="mt-2 text-sm text-gray-600">
++                                        {{ assignedProfileName
++                                            ? 'Assigned: ' + assignedProfileName
++                                            : 'No outbound profile assigned.' }}
++                                    </p>
++
++                                    <div class="mt-3 flex flex-wrap gap-2">
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                            @click="assignProfile">
++                                            Save Assignment
++                                        </button>
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md border bg-white px-3 py-2 text-sm"
++                                            @click="newProfile">
++                                            New Profile
++                                        </button>
++
++                                        <button v-if="selectedProfile"
++                                            type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md border bg-white px-3 py-2 text-sm"
++                                            @click="editProfile">
++                                            Edit Profile
++                                        </button>
++
++                                    </div>
++                                </div>
++
++                                <div v-if="profileEditor"
++                                    class="mt-4 rounded-md border bg-white p-4">
++
++                                    <h4 class="font-semibold">
++                                        {{ profileEditor === 'create'
++                                            ? 'Create Trunking Profile'
++                                            : 'Edit Trunking Profile' }}
++                                    </h4>
++
++                                    <label class="mt-3 block text-sm">
++                                        Profile Name
++                                    </label>
++
++                                    <input v-model="profileName"
++                                        :disabled="profileBusy"
++                                        class="mt-1 block w-full rounded-md border-gray-300 text-sm" />
++
++                                    <label class="mt-3 block text-sm">
++                                        SIP Trunk Token
++                                    </label>
++
++                                    <input v-model="profileToken"
++                                        type="password"
++                                        autocomplete="new-password"
++                                        :disabled="profileBusy"
++                                        class="mt-1 block w-full rounded-md border-gray-300 text-sm" />
++
++                                    <p class="mt-1 text-xs text-gray-500">
++                                        {{ profileEditor === 'update'
++                                            ? 'Leave blank to retain the existing token.'
++                                            : 'Enter the SIP Trunk Token from the 14IP portal.' }}
++                                    </p>
++
++                                    <label class="mt-3 flex items-center gap-2 text-sm">
++                                        <input type="checkbox"
++                                            v-model="profileEnabled"
++                                            :disabled="profileBusy" />
++                                        Profile enabled
++                                    </label>
++
++                                    <p class="mt-2 text-xs text-gray-500">
++                                        Changes to an existing profile affect
++                                        all telephone numbers assigned to it.
++                                    </p>
++
++                                    <div class="mt-3 flex gap-2">
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                            @click="saveProfile">
++                                            Save Profile
++                                        </button>
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md border px-3 py-2 text-sm"
++                                            @click="closeProfileEditor">
++                                            Cancel
++                                        </button>
++
++                                    </div>
++                                </div>
++
++                                <p v-if="profileNotice"
++                                    class="mt-3 text-sm text-gray-700">
++                                    {{ profileNotice }}
++                                </p>
++
++                            </div>
++
++                            <div v-if="!loading && options?.routes?.fourteenip_webhook"
++                                class="mt-5 rounded-lg border border-gray-200 bg-gray-50 p-4">
++
++                                <h3 class="text-base font-semibold text-gray-900">
++                                    14IP Webhook Configuration
++                                </h3>
++
++                                <p class="mt-2 text-sm text-gray-600">
++                                    Webhook Type: Standard
++                                </p>
++
++                                <p class="mt-2 text-sm text-gray-600">
++                                    Copy the generated webhook URL into the messaging
++                                    settings for this number in the 14IP portal.
++                                </p>
++
++                                <div v-if="webhookUrl" class="mt-3">
++                                    <input
++                                        :type="showWebhook ? 'text' : 'password'"
++                                        :value="webhookUrl"
++                                        readonly
++                                        autocomplete="off"
++                                        class="block w-full rounded-md border-gray-300 text-sm"
++                                    />
++
++                                    <div class="mt-3 flex flex-wrap gap-2">
++                                        <button type="button"
++                                            class="rounded-md border bg-white px-3 py-2 text-sm"
++                                            @click="showWebhook = !showWebhook">
++                                            {{ showWebhook ? 'Hide URL' : 'Show URL' }}
++                                        </button>
++
++                                        <button type="button"
++                                            class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                            @click="copyWebhook">
++                                            Copy Webhook URL
++                                        </button>
++                                    </div>
++                                </div>
++
++                                <div class="mt-3 flex flex-wrap gap-2">
++                                    <button type="button"
++                                        :disabled="webhookBusy"
++                                        class="rounded-md border bg-white px-3 py-2 text-sm"
++                                        @click="manageWebhook('show')">
++                                        Load Webhook URL
++                                    </button>
++
++                                    <button v-if="!webhookUrl" type="button"
++                                        :disabled="webhookBusy"
++                                        class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                        @click="generateWebhook">
++                                        Generate Webhook Token
++                                    </button>
++
++                                    <button v-if="webhookUrl" type="button"
++                                        :disabled="webhookBusy"
++                                        class="rounded-md border border-red-300 px-3 py-2 text-sm text-red-700"
++                                        @click="rotateWebhook">
++                                        Regenerate Token
++                                    </button>
++                                </div>
++
++                                <p v-if="webhookNotice"
++                                    class="mt-2 text-sm text-gray-700">
++                                    {{ webhookNotice }}
++                                </p>
++
++                                <p class="mt-3 text-xs text-gray-500">
++                                    Generating or replacing a token may invalidate
++                                    the existing webhook URL. Update the 14IP portal
++                                    immediately afterward.
++                                </p>
++                            </div>
++
++
+                         </DialogPanel>
+ 
+ 
+@@ -113,7 +337,8 @@
+ <script setup>
+ import { clearServerFormErrors } from '../../../composables/serverFormErrors.js';
+ import { trans } from '@i18n';
+-import { ref } from "vue";
++import { ref, watch, computed } from "vue";
++import axios from "axios";
+ import { Dialog, DialogPanel, DialogTitle, TransitionChild, TransitionRoot } from '@headlessui/vue'
+ import { XMarkIcon } from "@heroicons/vue/24/solid";
+ 
+@@ -219,6 +444,229 @@ const handleError = (error, details, form$) => {
+ 
+ 
+ 
++
++const webhookUrl = ref('')
++const showWebhook = ref(false)
++const webhookBusy = ref(false)
++const webhookNotice = ref('')
++
++const resetWebhook = () => {
++    webhookUrl.value = ''
++    showWebhook.value = false
++    webhookNotice.value = ''
++}
++
++watch(
++    () => [props.show, props.options?.item?.sms_destination_uuid],
++    resetWebhook
++)
++
++const manageWebhook = async (action) => {
++    const endpoint = props.options?.routes?.fourteenip_webhook
++    if (!endpoint || webhookBusy.value) return
++
++    webhookBusy.value = true
++    webhookNotice.value = ''
++    webhookUrl.value = ''
++    showWebhook.value = false
++
++    try {
++        const response = await axios.post(endpoint, { action })
++        webhookUrl.value = response.data.webhook_url || ''
++        webhookNotice.value = webhookUrl.value
++            ? 'Webhook URL ready.'
++            : 'No individual token has been generated.'
++    } catch {
++        webhookNotice.value = 'Unable to manage webhook credentials.'
++    } finally {
++        webhookBusy.value = false
++    }
++}
++
++const generateWebhook = () => {
++    if (window.confirm(
++        'Generate an individual webhook token? Update the 14IP portal afterward.'
++    )) {
++        manageWebhook('generate')
++    }
++}
++
++const rotateWebhook = () => {
++    if (window.confirm(
++        'Replace this token? The previous webhook URL will stop working.'
++    )) {
++        manageWebhook('rotate')
++    }
++}
++
++const copyWebhook = async () => {
++    try {
++        await navigator.clipboard.writeText(webhookUrl.value)
++        webhookNotice.value = 'Webhook URL copied.'
++    } catch {
++        webhookNotice.value = 'Copy failed. Show the URL and copy it manually.'
++    }
++}
++
++
++
++const profiles = ref([])
++const profilesLoaded = ref(false)
++const selectedProfile = ref('')
++const assignedProfile = ref('')
++const profileBusy = ref(false)
++const profileNotice = ref('')
++const profileEditor = ref('')
++const editingProfileUuid = ref('')
++const profileName = ref('')
++const profileToken = ref('')
++const profileEnabled = ref(true)
++
++let profileGeneration = 0
++
++const assignedProfileName = computed(() =>
++    profiles.value.find(
++        p => p.profile_uuid === assignedProfile.value
++    )?.name || ''
++)
++
++const closeProfileEditor = () => {
++    profileEditor.value = ''
++    editingProfileUuid.value = ''
++    profileName.value = ''
++    profileToken.value = ''
++    profileEnabled.value = true
++}
++
++const resetProfiles = () => {
++    profileGeneration++
++    profiles.value = []
++    profilesLoaded.value = false
++    selectedProfile.value = ''
++    assignedProfile.value = ''
++    profileBusy.value = false
++    profileNotice.value = ''
++    closeProfileEditor()
++}
++
++watch(
++    () => [props.show, props.options?.item?.sms_destination_uuid],
++    resetProfiles,
++    { flush: 'sync' }
++)
++
++const manageProfile = async (action, fields = {}) => {
++    const endpoint = props.options?.routes?.fourteenip_profiles
++
++    if (!endpoint || profileBusy.value) return false
++
++    const generation = profileGeneration
++
++    profileBusy.value = true
++    profileNotice.value = ''
++
++    try {
++        const response = await axios.post(
++            endpoint,
++            { action, ...fields }
++        )
++
++        if (generation !== profileGeneration) return false
++
++        profiles.value = response.data.profiles || []
++        assignedProfile.value =
++            response.data.assigned_profile_uuid || ''
++        selectedProfile.value = assignedProfile.value
++        profilesLoaded.value = true
++
++        profileNotice.value = action === 'list'
++            ? 'Trunking profiles loaded.'
++            : 'Trunking profile settings saved.'
++
++        return true
++
++    } catch {
++        if (generation === profileGeneration) {
++            profileNotice.value =
++                'Unable to save or load trunking profiles. Check permissions and profile details.'
++        }
++
++        return false
++
++    } finally {
++        if (generation === profileGeneration) {
++            profileBusy.value = false
++        }
++    }
++}
++
++const assignProfile = () => manageProfile('assign', {
++    profile_uuid: selectedProfile.value || null
++})
++
++const newProfile = () => {
++    closeProfileEditor()
++    profileEditor.value = 'create'
++}
++
++const editProfile = () => {
++    const profile = profiles.value.find(
++        p => p.profile_uuid === selectedProfile.value
++    )
++
++    if (!profile) return
++
++    closeProfileEditor()
++
++    profileEditor.value = 'update'
++    editingProfileUuid.value = profile.profile_uuid
++    profileName.value = profile.name
++    profileEnabled.value = profile.enabled
++}
++
++const saveProfile = async () => {
++    if (!profileName.value.trim()) {
++        profileNotice.value = 'Enter a profile name.'
++        return
++    }
++
++    if (profileEditor.value === 'create'
++        && !profileToken.value.trim()) {
++        profileNotice.value = 'Enter the SIP Trunk Token.'
++        return
++    }
++
++    const fields = {
++        name: profileName.value,
++        enabled: profileEnabled.value,
++    }
++
++    if (profileEditor.value === 'update') {
++        if (!window.confirm(
++            'Update this shared profile? All assigned telephone numbers may be affected.'
++        )) return
++
++        fields.profile_uuid = editingProfileUuid.value
++    }
++
++    if (profileToken.value.trim()) {
++        fields.api_token = profileToken.value.trim()
++    }
++
++    profileToken.value = ''
++
++    const generation = profileGeneration
++    const success = await manageProfile(
++        profileEditor.value,
++        fields
++    )
++
++    if (success && generation === profileGeneration) {
++        closeProfileEditor()
++    }
++}
++
++
+ </script>
+ 
+ <style scoped>
+diff --git a/routes/api.php b/routes/api.php
+index 726c8d3..60b6818 100644
+--- a/routes/api.php
++++ b/routes/api.php
+@@ -994,6 +994,8 @@ Route::group(['middleware' => ['auth:sanctum', 'api.cookie.auth']], function ()
+     Route::post('/messages/retry', [MessageController::class, 'retry'])->name('messages.retry');
+ 
+     // Message Settings
++    Route::post('/message-settings/{setting}/14ip-webhook', [MessageSettingsController::class, 'fourteenIpWebhook'])->name('messages.settings.14ip.webhook');
++    Route::post('/message-settings/{setting}/14ip-profiles', [\App\Http\Controllers\FourteenIpProfileController::class, 'manage'])->name('messages.settings.14ip.profiles');
+     Route::get('/message-settings/data', [MessageSettingsController::class, 'getData'])->name('messages.settings.data');
+     Route::put('/message-settings/{setting}', [MessageSettingsController::class, 'update'])->name('messages.settings.update');
+     Route::post('/message-settings', [MessageSettingsController::class, 'store'])->name('messages.settings.store');
+diff --git a/routes/web.php b/routes/web.php
+index c9c6643..e5d8490 100644
+--- a/routes/web.php
++++ b/routes/web.php
+@@ -116,6 +116,7 @@ Route::webhooks('webhook/telnyx/sms', 'telnyx_messaging');
+ Route::webhooks('webhook/clicksend/sms', 'clicksend_messaging');
+ Route::webhooks('webhook/apidaze/sms', 'apidaze_messaging');
+ Route::webhooks('webhook/bulkvs/sms', 'bulkvs_messaging');
++Route::webhooks('webhook/14ip/sms', 'fourteenip_messaging');
+ Route::webhooks('webhook/voipms/sms', 'voipms_messaging');
+ Route::webhooks('webhook/fibernetics/sms', 'fibernetics_messaging', 'get');
+ Route::post('webhook/fibernetics/sms', FiberneticsMmsWebhookController::class)

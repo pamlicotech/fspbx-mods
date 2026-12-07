@@ -1,0 +1,31 @@
+# Environment files
+.env
+.env.*
+
+# Credentials and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+
+# Backups
+*.bak
+*.backup
+*.backup*
+*.sql
+*.sql.gz
+*.tar.gz
+*.zip
+
+# Logs
+*.log
+
+# Dependencies
+node_modules/
+vendor/
+
+# Temporary files
+tmp/
+.DS_Store
