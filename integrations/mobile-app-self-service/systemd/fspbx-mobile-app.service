@@ -1,0 +1,20 @@
+[Unit]
+Description=FSPBX Mobile App Management Backend
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+RuntimeDirectory=fspbx-mobile-app
+RuntimeDirectoryMode=0700
+WorkingDirectory=@FSPBX_DIR@
+Environment="FSPBX_DIR=@FSPBX_DIR@"
+ExecStart=/usr/bin/python3 /usr/local/lib/fspbx-mobile-app/server.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

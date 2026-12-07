@@ -9,7 +9,7 @@ BASE_FILE="$MOD_DIR/manifest/fspbx-base-commit.txt"
 VERSION_FILE="$MOD_DIR/manifest/version.txt"
 PATCH_FILE="$MOD_DIR/patches/fspbx-core.patch"
 
-if [[ ! -f "$BASE_FILE" || ! -f "$PATCH_FILE" ]]; then
+if [[ ! -f "$BASE_FILE" ]]; then
     echo "ERROR: Invalid modification package: $MOD_DIR"
     exit 1
 fi
@@ -35,6 +35,27 @@ else
     echo "Compatibility: UNVERIFIED FSPBX version"
     echo "Expected: $EXPECTED_COMMIT"
     echo "Current:  $CURRENT_COMMIT"
+fi
+
+if [[ -f "$MOD_DIR/manifest/package-type.txt" ]] \
+    && [[ "$(cat "$MOD_DIR/manifest/package-type.txt")" == "standalone" ]]; then
+
+    echo "Package type: Standalone integration"
+    echo "Core application patch: Not required"
+
+    if [[ "$EXPECTED_COMMIT" == "$CURRENT_COMMIT" ]]; then
+        echo "STATUS: COMPATIBLE BASELINE"
+    else
+        echo "STATUS: MANUAL REVIEW REQUIRED"
+    fi
+
+    echo "Standalone installation state is verified separately."
+    exit 0
+fi
+
+if [[ ! -f "$PATCH_FILE" ]]; then
+    echo "ERROR: Required application patch missing."
+    exit 1
 fi
 
 PATCH_STATE="conflict"

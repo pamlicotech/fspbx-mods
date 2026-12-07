@@ -1,0 +1,137 @@
+[
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_allow_other_extensions",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Allow requests for other extensions in the same domain"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_discord_webhook",
+        "default_setting_name": "text",
+        "default_setting_value": "",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Discord support request webhook"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_enabled",
+        "default_setting_name": "boolean",
+        "default_setting_value": "false",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Enable mobile app telephone menu"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_feature_code",
+        "default_setting_name": "text",
+        "default_setting_value": "*66",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Mobile app management feature code"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_max_pin_attempts",
+        "default_setting_name": "numeric",
+        "default_setting_value": "3",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Maximum password reset PIN attempts"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_mobile_monthly_price",
+        "default_setting_name": "text",
+        "default_setting_value": "",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Additional monthly mobile app subscription price"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_mobile_password_reset",
+        "default_setting_name": "text",
+        "default_setting_value": "",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Mobile app password reset authorization PIN"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_password_reset_enabled",
+        "default_setting_name": "boolean",
+        "default_setting_value": "false",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Allow telephone password resets"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_record_authorization",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Record verbal billing authorization"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_record_authorization_max_seconds",
+        "default_setting_name": "numeric",
+        "default_setting_value": "30",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Maximum authorization recording duration"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_record_authorization_playback",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Play back recorded authorization"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_record_authorization_required",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Require recorded billing authorization"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_request_cooldown_minutes",
+        "default_setting_name": "numeric",
+        "default_setting_value": "60",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Duplicate subscription request cooldown"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_require_billing_authority",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Require caller to confirm billing authority"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_subscription_request_enabled",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Allow mobile app subscription requests"
+    }
+]

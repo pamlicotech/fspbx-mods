@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
 
@@ -96,6 +96,7 @@ menu() {
         echo "4) Check Installed Modifications"
         echo "5) Check FSPBX Compatibility"
         echo "6) Uninstall / Rollback"
+        echo "7) Mobile App Self-Service"
         echo "0) Exit"
         echo
 
@@ -123,6 +124,9 @@ menu() {
                 ;;
             6)
                 echo "Automatic rollback not yet enabled."
+                ;;
+            7)
+                bash "$REPO_DIR/integrations/mobile-app-self-service/menu.sh"
                 ;;
             0)
                 exit 0
