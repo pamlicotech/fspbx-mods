@@ -1,0 +1,12 @@
+{
+    "identifier": "factory-default",
+    "name": "Default",
+    "description": "Factory default wallpaper supplied with FSPBX Wallpaper Manager.",
+    "scope": "global",
+    "master_file": "default-master.png",
+    "width": 1666,
+    "height": 944,
+    "resize_mode": "stretch",
+    "format": "png",
+    "version": 1
+}
