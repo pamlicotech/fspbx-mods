@@ -328,6 +328,32 @@ class WallpaperService
         });
     }
 
+    public function deleteSize(
+        WallpaperLibrary $library,
+        int $width,
+        int $height
+    ): bool {
+        $this->validateSize($width, $height);
+
+        return DB::transaction(function () use (
+            $library, $width, $height
+        ) {
+            $library = $this->lockLibrary($library);
+
+            $variant = $library->variants()
+                ->where('width', $width)
+                ->where('height', $height)
+                ->first();
+
+            if (!$variant) {
+                return false;
+            }
+
+            // Preserve versioned files and existing public URLs.
+            return (bool) $variant->delete();
+        });
+    }
+
     public function generateRequired(
         WallpaperLibrary $library,
         array $inventory,

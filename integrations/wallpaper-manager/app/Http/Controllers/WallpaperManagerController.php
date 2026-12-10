@@ -138,6 +138,67 @@ class WallpaperManagerController extends Controller
             ($b['width'] * $b['height'])
         );
 
+        // FSPBX_WALLPAPER_NATIVE_UI_V1
+        if (!$request->boolean('legacy')) {
+            $service = $this->service();
+            $baseUrl = config('app.url');
+
+            $variantMap = $variants->keyBy(
+                fn ($v) => $v->width . 'x' . $v->height
+            );
+
+            $nativeSizes = [];
+
+            foreach ($sizes as $key => $size) {
+                $variant = $variantMap->get($key);
+                $path = $variant?->activePath();
+
+                $nativeSizes[] = [
+                    'key' => $key,
+                    'width' => $size['width'],
+                    'height' => $size['height'],
+                    'quantity' => $size['quantity'],
+                    'has_variant' => $variant !== null,
+                    'custom_enabled' =>
+                        (bool) $variant?->custom_enabled,
+                    'has_custom' =>
+                        !empty($variant?->custom_path),
+                    'url' => $path
+                        ? $service->publicUrl($path, $baseUrl)
+                        : null,
+                ];
+            }
+
+            return \Inertia\Inertia::render(
+                'WallpaperManager',
+                [
+                    'scope' => $scope,
+                    'domainName' => $domain === null
+                        ? 'Global Wallpapers'
+                        : session('domain_name'),
+                    'libraries' => $libraries,
+                    'library' => $library,
+                    'inventory' => $inventory,
+                    'sizes' => $nativeSizes,
+                    'masterUrl' => $library?->master_path
+                        ? $service->publicUrl(
+                            $library->master_path,
+                            $baseUrl
+                        )
+                        : null,
+                    'indexUrl' => route(
+                        'wallpaper-manager.index'
+                    ),
+                    'actionUrl' => route(
+                        'wallpaper-manager.action',
+                        ['native' => 1]
+                    ),
+                    'status' => session('status'),
+                ]
+            );
+        }
+        // FSPBX_WALLPAPER_NATIVE_UI_V1_END
+
         return view('wallpaper-manager.index', [
             'scope' => $scope,
             'domainName' => $domain === null
@@ -162,7 +223,7 @@ class WallpaperManagerController extends Controller
         $scope = $domain === null ? 'global' : 'domain';
 
         $data = $request->validate([
-            'action' => 'required|in:create,master,generate,generate_all,custom,revert,restore,resize_mode',
+            'action' => 'required|in:create,master,generate,generate_all,custom,revert,restore,resize_mode,delete_size',
             'library' => 'nullable|uuid',
         ]);
 
@@ -183,6 +244,7 @@ class WallpaperManagerController extends Controller
                 [
                     'scope' => $scope,
                     'library' => $library->library_uuid,
+                'native' => $request->boolean('native') ? 1 : null,
                 ]
             )->with('status', 'Wallpaper library created.');
         }
@@ -197,7 +259,7 @@ class WallpaperManagerController extends Controller
 
         if (in_array(
             $data['action'],
-            ['generate', 'custom', 'revert', 'restore'],
+            ['generate', 'custom', 'revert', 'restore', 'delete_size'],
             true
         )) {
             $size = $request->validate([
@@ -295,6 +357,33 @@ class WallpaperManagerController extends Controller
                         'Previous custom wallpaper restored.';
                     break;
 
+                case 'delete_size':
+                    $inventory = $this->inventory($domain);
+                    $key = $width . 'x' . $height;
+
+                    $quantity = (int) (
+                        $inventory['resolutions'][$key]['quantity']
+                        ?? 0
+                    );
+
+                    if ($quantity > 0 &&
+                        !$request->boolean('confirm_in_use')) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'wallpaper' =>
+                                "This resolution is required by {$quantity} configured phones. Confirm deletion first.",
+                        ]);
+                    }
+
+                    $deleted = $service->deleteSize(
+                        $library, $width, $height
+                    );
+
+                    $message = $deleted
+                        ? 'Resolution deleted. Existing image URLs preserved.'
+                        : 'Resolution does not exist.';
+
+                    break;
+
                 case 'resize_mode':
                     $mode = $request->validate([
                         'resize_mode' =>
@@ -325,6 +414,7 @@ class WallpaperManagerController extends Controller
             [
                 'scope' => $scope,
                 'library' => $library->library_uuid,
+                'native' => $request->boolean('native') ? 1 : null,
             ]
         )->with('status', $message);
     }

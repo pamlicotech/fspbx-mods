@@ -19,3 +19,28 @@ Route::middleware(['auth'])
         )->name('action');
 
     });
+
+
+// FSPBX_DEVICE_WALLPAPER_ROUTES
+Route::middleware(['auth'])
+    ->prefix('wallpaper-manager/devices')
+    ->name('wallpaper-manager.devices.')
+    ->group(function () {
+
+        Route::get(
+            '/{deviceUuid}',
+            [
+                \App\Http\Controllers\DeviceWallpaperController::class,
+                'show'
+            ]
+        )->name('show');
+
+        Route::post(
+            '/{deviceUuid}',
+            [
+                \App\Http\Controllers\DeviceWallpaperController::class,
+                'save'
+            ]
+        )->name('save');
+    });
+// FSPBX_DEVICE_WALLPAPER_ROUTES_END
