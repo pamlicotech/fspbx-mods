@@ -30,6 +30,10 @@ const selected = computed(() =>
     )
 )
 
+const inheritedPreview = computed(() =>
+    data.value?.inherited_preview || null
+)
+
 function applyData(result) {
     data.value = result
     mode.value = result.assignment.mode
@@ -293,6 +297,60 @@ watch(
                 </p>
 
             </div>
+
+            <!-- FSPBX_WALLPAPER_DEVICE_PREVIEW_V1 -->
+            <div v-if="mode === 'inherit'"
+                 class="rounded-lg border bg-white p-4 space-y-2">
+
+                <h4 class="text-sm font-semibold">
+                    Wallpaper Preview
+                </h4>
+
+                <p class="text-xs text-gray-500">
+                    {{ inheritedPreview?.source }}
+                </p>
+
+                <p v-if="inheritedPreview?.library"
+                   class="text-sm font-medium">
+                    {{ inheritedPreview.library.name }}
+                </p>
+
+                <img
+                    v-if="inheritedPreview?.library?.ready"
+                    :src="inheritedPreview.library.preview"
+                    alt="Inherited telephone wallpaper"
+                    class="max-h-40 max-w-full rounded border object-contain">
+
+                <template v-else-if="inheritedPreview?.library?.master_preview">
+                    <img
+                        :src="inheritedPreview.library.master_preview"
+                        alt="Master wallpaper"
+                        class="max-h-40 max-w-full rounded border object-contain">
+
+                    <p class="text-xs text-amber-700">
+                        Master image preview only.
+                        The telephone resolution is not ready.
+                    </p>
+                </template>
+
+                <p v-else class="text-sm text-gray-500">
+                    No managed wallpaper preview is available.
+                </p>
+
+                <p v-if="data.phone.resolution"
+                   class="text-xs text-gray-500">
+                    Telephone resolution:
+                    {{ data.phone.resolution.join(' × ') }}
+                </p>
+
+            </div>
+
+            <div v-if="mode === 'unmanaged'"
+                 class="rounded-lg border bg-white p-3 text-sm text-gray-500">
+                Wallpaper Manager will not override the existing
+                telephone wallpaper configuration.
+            </div>
+            <!-- FSPBX_WALLPAPER_DEVICE_PREVIEW_V1_END -->
 
             <div class="flex items-center justify-between gap-3">
 

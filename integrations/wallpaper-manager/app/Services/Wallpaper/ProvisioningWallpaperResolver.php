@@ -4,8 +4,6 @@ namespace App\Services\Wallpaper;
 
 use App\Models\Devices;
 use App\Models\ProvisioningTemplate;
-use App\Models\Wallpaper\WallpaperLibrary;
-use Illuminate\Support\Facades\DB;
 
 class ProvisioningWallpaperResolver
 {
@@ -24,27 +22,20 @@ class ProvisioningWallpaperResolver
             return $settings;
         }
 
-        $assignment = DB::table('wallpaper_device_assignments')
-            ->where('device_uuid', $device->device_uuid)
-            ->where('domain_uuid', $device->domain_uuid)
-            ->where('mode', 'library')
-            ->first();
+        // FSPBX_WALLPAPER_INHERITANCE_V1
+        $effective = app(
+            WallpaperDefaultService::class
+        )->resolve(
+            (string) $device->device_uuid,
+            (string) $device->domain_uuid
+        );
 
-        if (!$assignment || !$assignment->library_uuid) {
-            return $settings;
-        }
-
-        $library = WallpaperLibrary::query()
-            ->whereKey($assignment->library_uuid)
-            ->where(function ($query) use ($device) {
-                $query->whereNull('domain_uuid')
-                    ->orWhere('domain_uuid', $device->domain_uuid);
-            })
-            ->first();
+        $library = $effective['library'];
 
         if (!$library) {
             return $settings;
         }
+        // FSPBX_WALLPAPER_INHERITANCE_V1_END
 
         $inventory = new InventoryService(
             config('phone-display-profiles', [])

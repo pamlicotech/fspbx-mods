@@ -6,6 +6,7 @@ use App\Models\Wallpaper\WallpaperLibrary;
 use App\Services\Wallpaper\ImageService;
 use App\Services\Wallpaper\InventoryService;
 use App\Services\Wallpaper\WallpaperService;
+use App\Services\Wallpaper\WallpaperDefaultService;
 use App\Services\Auth\PermissionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -179,6 +180,12 @@ class WallpaperManagerController extends Controller
                     'libraries' => $libraries,
                     'library' => $library,
                     'inventory' => $inventory,
+                    'defaultSettings' => app(
+                        WallpaperDefaultService::class
+                    )->getDefault($domain),
+                    'globalDefault' => app(
+                        WallpaperDefaultService::class
+                    )->getDefault(null),
                     'sizes' => $nativeSizes,
                     'masterUrl' => $library?->master_path
                         ? $service->publicUrl(
@@ -223,9 +230,74 @@ class WallpaperManagerController extends Controller
         $scope = $domain === null ? 'global' : 'domain';
 
         $data = $request->validate([
-            'action' => 'required|in:create,master,generate,generate_all,custom,revert,restore,resize_mode,delete_size',
+            'action' => 'required|in:create,master,generate,generate_all,custom,revert,restore,resize_mode,delete_size,set_default',
             'library' => 'nullable|uuid',
         ]);
+
+        // FSPBX_WALLPAPER_DEFAULT_SETTINGS_V1
+        if ($data['action'] === 'set_default') {
+            $input = $request->validate([
+                'default_mode' =>
+                    $domain === null
+                        ? 'required|in:library,unmanaged'
+                        : 'required|in:inherit,library,unmanaged',
+
+                'default_library_uuid' =>
+                    'nullable|required_if:default_mode,library|uuid',
+            ]);
+
+            try {
+                $uuid = null;
+
+                if ($input['default_mode'] === 'library') {
+                    $selected = $this->libraries($domain)
+                        ->whereKey($input['default_library_uuid'])
+                        ->firstOrFail();
+
+                    abort_unless(
+                        $selected->master_path,
+                        422,
+                        'The selected library requires a master image.'
+                    );
+
+                    $this->service()->generateRequired(
+                        $selected,
+                        $this->inventory($domain)
+                    );
+
+                    $uuid = $selected->library_uuid;
+                }
+
+                app(
+                    WallpaperDefaultService::class
+                )->setDefault(
+                    $domain,
+                    $input['default_mode'],
+                    $uuid
+                );
+
+            } catch (\Throwable $e) {
+                report($e);
+
+                return back()->withErrors([
+                    'wallpaper' =>
+                        'Unable to save default wallpaper. Verify the selected library and image files.',
+                ]);
+            }
+
+            return redirect()->route(
+                'wallpaper-manager.index',
+                [
+                    'scope' => $scope,
+                    'library' => $data['library'] ?? null,
+                    'native' => 1,
+                ]
+            )->with(
+                'status',
+                'Default wallpaper saved. No synchronization requests were sent.'
+            );
+        }
+        // FSPBX_WALLPAPER_DEFAULT_SETTINGS_V1_END
 
         if ($data['action'] === 'create') {
             $input = $request->validate([

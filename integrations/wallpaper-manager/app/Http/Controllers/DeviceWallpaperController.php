@@ -136,9 +136,16 @@ class DeviceWallpaperController extends Controller
                     'scope' => $library->domain_uuid
                         ? 'customer'
                         : 'global',
-                    'ready' => (bool) $path,
+                    'ready' => $path &&
+                        is_readable(public_path($path)),
                     'has_master' =>
                         (bool) $library->master_path,
+                    'master_preview' => $library->master_path
+                        ? $service->publicUrl(
+                            $library->master_path,
+                            config('app.url')
+                        )
+                        : null,
                     'preview' => $path
                         ? $service->publicUrl(
                             $path,
@@ -149,7 +156,38 @@ class DeviceWallpaperController extends Controller
             })
             ->values();
 
+        // FSPBX_WALLPAPER_DEVICE_PREVIEW_V1
+        $defaults = app(
+            \App\Services\Wallpaper\WallpaperDefaultService::class
+        );
+
+        $customer = $defaults->getDefault(
+            (string) $device->domain_uuid
+        );
+
+        $inherited = $customer['mode'] === 'inherit'
+            ? $defaults->getDefault(null)
+            : $customer;
+
+        $inheritedLibrary = $inherited['mode'] === 'library'
+            ? $libraries->firstWhere(
+                'library_uuid',
+                $inherited['library_uuid']
+            )
+            : null;
+
+        $inheritedPreview = [
+            'source' => $inheritedLibrary
+                ? ($customer['mode'] === 'inherit'
+                    ? 'Global default'
+                    : 'Customer default')
+                : 'No managed default',
+            'library' => $inheritedLibrary,
+        ];
+        // FSPBX_WALLPAPER_DEVICE_PREVIEW_V1_END
+
         return response()->json([
+            'inherited_preview' => $inheritedPreview,
             'device_uuid' => $deviceUuid,
             'phone' => $info,
             'libraries' => $libraries,
