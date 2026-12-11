@@ -25,12 +25,19 @@ if [[ "$EXPECTED" != "$CURRENT" ]]; then
     exit 1
 fi
 
-exec 9>/run/lock/fspbx-wallpaper-install.lock
+if [[ "${WALLPAPER_INSTALL_LOCK_HELD:-0}" == "1" ]]; then
+    flock -n 9 || {
+        echo "Inherited installer lock unavailable."
+        exit 1
+    }
+else
+    exec 9>/run/lock/fspbx-wallpaper-install.lock
 
-flock -n 9 || {
-    echo "Another installation is running."
-    exit 1
-}
+    flock -n 9 || {
+        echo "Another installation is running."
+        exit 1
+    }
+fi
 
 test -f "$BUILD/manifest.json"
 test -f "$LIVE/manifest.json"

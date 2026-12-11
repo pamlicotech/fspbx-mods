@@ -48,7 +48,9 @@ echo "PHP GD: PASSED\n";
 mapfile -t FILES < <(
     cd "$PKG"
     find app config database/migrations resources/views routes \
-        -type f | sort
+        -type f \
+        ! -path 'app/Http/Controllers/ProvisioningController.php' \
+        | sort
 )
 
 echo "===== VALIDATING APPLICATION FILES ====="
@@ -59,14 +61,38 @@ for FILE in "${FILES[@]}"; do
     fi
 done
 
+is_wallpaper_owned() {
+    case "$1" in
+        app/Http/Controllers/WallpaperManagerController.php|\
+        app/Http/Controllers/DeviceWallpaperController.php|\
+        app/Models/Wallpaper/*|\
+        app/Services/Wallpaper/*|\
+        config/phone-display-profiles.php|\
+        resources/views/wallpaper-manager/*|\
+        routes/wallpaper-manager.php)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 echo "===== CHECKING FILE COLLISIONS ====="
 
 for FILE in "${FILES[@]}"; do
     if [[ -e "$FSPBX_DIR/$FILE" || -L "$FSPBX_DIR/$FILE" ]]; then
         if ! cmp -s "$PKG/$FILE" "$FSPBX_DIR/$FILE"; then
-            echo "File collision: $FILE"
-            echo "Installation aborted."
-            exit 1
+            if is_wallpaper_owned "$FILE" &&
+                [[ ! -L "$FSPBX_DIR/$FILE" ]] &&
+                grep -q "FSPBX_WALLPAPER_MANAGER_V1"                     "$FSPBX_DIR/routes/web.php"
+            then
+                echo "Wallpaper upgrade: $FILE"
+            else
+                echo "File collision: $FILE"
+                echo "Installation aborted."
+                exit 1
+            fi
         fi
     fi
 done
@@ -91,6 +117,29 @@ fi
 
 echo "ROUTE CHECK: PASSED"
 
+echo "===== SOURCE INTEGRATION PREFLIGHT ====="
+
+export FSPBX_DIR
+
+python3 "$PKG/scripts/integrate-wallpaper.py"
+
+echo "===== MENU PREFLIGHT ====="
+
+python3 "$PKG/scripts/install-menu.py"
+
+echo "===== FRONTEND REQUIREMENTS ====="
+
+command -v node
+command -v npm
+
+node --version
+npm --version
+
+test -d "$FSPBX_DIR/node_modules"
+test -s "$FSPBX_DIR/public/storage/vite/manifest.json"
+
+echo "FRONTEND REQUIREMENTS: PASSED"
+
 echo "===== APPLICATION FILES ====="
 
 printf '%s\n' "${FILES[@]}"
@@ -106,7 +155,7 @@ echo "  wallpaper_variants"
 echo "  wallpaper_display_profiles"
 
 echo
-echo "Telephone provisioning will not be modified."
+echo "Wallpaper provisioning will be integrated non-destructively."
 echo "FreeSWITCH will not be restarted."
 
 if [[ "$APPLY" != true ]]; then
@@ -134,9 +183,46 @@ BACKUP="/var/backups/fspbx-wallpaper/$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$BACKUP"
 chmod 0700 "$BACKUP"
 
+export WALLPAPER_BACKUP="$BACKUP"
+
+mkdir -p "$BACKUP/frontend"
+
+cp -a "$FSPBX_DIR/public/storage/vite/manifest.json" \
+    "$BACKUP/frontend/manifest.json"
+
+for FILE in \
+    app/Providers/AppServiceProvider.php \
+    app/Http/Controllers/ProvisioningController.php \
+    resources/js/Pages/components/forms/UpdateDeviceForm.vue
+do
+    cp --parents -a "$FILE" "$BACKUP/"
+done
+
 cp -a "$ROUTE_FILE" "$BACKUP/web.php"
 
 touch "$BACKUP/created-files.txt"
+
+backup_file() {
+    local FILE="$1"
+
+    if [[ -e "$FSPBX_DIR/$FILE" ]]; then
+        mkdir -p "$BACKUP/$(dirname "$FILE")"
+        cp -a "$FSPBX_DIR/$FILE" "$BACKUP/$FILE"
+    else
+        echo "$FILE" >> "$BACKUP/created-files.txt"
+    fi
+}
+
+while IFS= read -r FILE; do
+    backup_file "$FILE"
+done < <(
+    cd "$PKG"
+    find resources/js -type f \
+        ! -path '*/forms/UpdateDeviceForm.vue'
+)
+
+backup_file "resources/wallpaper-manager/factory/default-master.png"
+backup_file "resources/wallpaper-manager/factory/default.json"
 
 rollback() {
     local RESULT="$1"
@@ -147,6 +233,17 @@ rollback() {
     echo "Installation failed. Restoring application files."
 
     cp -a "$BACKUP/web.php" "$ROUTE_FILE"
+
+    for DIRECTORY in app resources config database routes; do
+        if [[ -d "$BACKUP/$DIRECTORY" ]]; then
+            cp -a "$BACKUP/$DIRECTORY/." "$FSPBX_DIR/$DIRECTORY/"
+        fi
+    done
+
+    if [[ -f "$BACKUP/frontend/manifest.json" ]]; then
+        cp -a "$BACKUP/frontend/manifest.json" \
+            "$FSPBX_DIR/public/storage/vite/manifest.json"
+    fi
 
     while IFS= read -r FILE; do
         [[ -n "$FILE" ]] && rm -f -- "$FSPBX_DIR/$FILE"
@@ -176,6 +273,23 @@ for FILE in "${FILES[@]}"; do
         install -D \
             -o root -g root -m 0644 \
             "$PKG/$FILE" "$FSPBX_DIR/$FILE"
+
+    elif ! cmp -s "$PKG/$FILE" "$FSPBX_DIR/$FILE"; then
+
+        if ! is_wallpaper_owned "$FILE"; then
+            echo "Unsafe upgrade rejected: $FILE"
+            false
+        fi
+
+        backup_file "$FILE"
+
+        install -o root -g root -m 0644 \
+            "$PKG/$FILE" "$FSPBX_DIR/$FILE.wallpaper-new"
+
+        mv -f "$FSPBX_DIR/$FILE.wallpaper-new" \
+            "$FSPBX_DIR/$FILE"
+
+        echo "Upgraded: $FILE"
     fi
 done
 
@@ -195,6 +309,14 @@ PHP
 fi
 
 php -l "$ROUTE_FILE"
+
+echo "===== INTEGRATING WALLPAPER SOURCE ====="
+
+python3 "$PKG/scripts/integrate-wallpaper.py" --apply
+
+echo "===== INSTALLING MENU ====="
+
+python3 "$PKG/scripts/install-menu.py" --apply
 
 echo "===== CLEARING APPLICATION CACHES ====="
 
@@ -232,6 +354,43 @@ sudo -u www-data test -r "$FACTORY/default-master.png"
 
 echo "FACTORY WALLPAPER: INSTALLED"
 
+echo "===== INSTALLING FRONTEND SOURCE ====="
+
+while IFS= read -r FILE; do
+    install -D -o root -g root -m 0644 \
+        "$PKG/$FILE" "$FSPBX_DIR/$FILE"
+done < <(
+    cd "$PKG"
+    find resources/js -type f \
+        ! -path '*/forms/UpdateDeviceForm.vue'
+)
+
+echo "===== COMPILING FRONTEND ====="
+
+BUILD_DIR=$(mktemp -d /tmp/fspbx-wallpaper-build-XXXXXX)
+
+echo "Build directory: $BUILD_DIR"
+
+cd "$FSPBX_DIR"
+
+nice -n 10 env \
+    NODE_OPTIONS="--max-old-space-size=2048" \
+    npm run build -- --outDir "$BUILD_DIR" \
+    > "$BACKUP/frontend-build.log" 2>&1
+
+test -s "$BUILD_DIR/manifest.json"
+
+echo "FRONTEND BUILD: PASSED"
+
+echo "===== DEPLOYING FRONTEND ====="
+
+WALLPAPER_INSTALL_LOCK_HELD=1 \
+    bash "$PKG/scripts/deploy-native-ui.sh" "$BUILD_DIR"
+
+echo "FRONTEND DEPLOYMENT: PASSED"
+
+rm -rf -- "$BUILD_DIR"
+
 trap - ERR INT TERM
 
 echo
@@ -240,5 +399,5 @@ echo "WALLPAPER MANAGER INSTALLATION COMPLETE"
 echo "=========================================="
 echo "Backup: $BACKUP"
 echo "Application path: /wallpaper-manager"
-echo "Automatic telephone provisioning: Not enabled"
+echo "Automatic wallpaper provisioning: Integrated"
 echo "FreeSWITCH was not restarted."
