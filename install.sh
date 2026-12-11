@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
 
@@ -86,6 +86,43 @@ check_compatibility() {
     check_all
 }
 
+wallpaper_menu() {
+    while true; do
+        header
+
+        echo "Wallpaper Manager"
+        echo "------------------------------------------------"
+        echo "1) Install / Upgrade Wallpaper Manager"
+        echo "2) Dry Run / Validate Installation"
+        echo "3) Check Compatibility"
+        echo "0) Return to Main Menu"
+        echo
+
+        read -rp "Select an option: " choice || return 0
+
+        case "$choice" in
+            1)
+                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --apply || echo "Installation failed."
+                ;;
+            2)
+                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --dry-run || echo "Validation failed."
+                ;;
+            3)
+                check_mod "integrations/wallpaper-manager" || echo "Compatibility check failed."
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo "Invalid selection."
+                ;;
+        esac
+
+        echo
+        read -rp "Press Enter to continue..." || return 0
+    done
+}
+
 menu() {
     while true; do
         header
@@ -97,6 +134,7 @@ menu() {
         echo "5) Check FSPBX Compatibility"
         echo "6) Uninstall / Rollback"
         echo "7) Mobile App Self-Service"
+        echo "8) Wallpaper Manager"
         echo "0) Exit"
         echo
 
@@ -127,6 +165,9 @@ menu() {
                 ;;
             7)
                 bash "$REPO_DIR/integrations/mobile-app-self-service/menu.sh"
+                ;;
+            8)
+                wallpaper_menu
                 ;;
             0)
                 exit 0
