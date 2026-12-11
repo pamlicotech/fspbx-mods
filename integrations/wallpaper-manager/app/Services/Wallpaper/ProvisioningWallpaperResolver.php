@@ -77,6 +77,23 @@ class ProvisioningWallpaperResolver
             return $settings;
         }
 
+        // FSPBX_CLEARLYIP_IMAGE_COMPATIBILITY_V1
+        if ($vendor === 'clearlyip') {
+            $compatible = app(
+                ClearlyIpImageService::class
+            )->prepare(
+                public_path($path),
+                $width,
+                $height
+            );
+
+            $path = substr(
+                $compatible,
+                strlen(rtrim(public_path(), '/')) + 1
+            );
+        }
+        // FSPBX_CLEARLYIP_IMAGE_COMPATIBILITY_V1_END
+
         $service = new WallpaperService(
             new ImageService(),
             public_path()
