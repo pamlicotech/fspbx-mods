@@ -9,6 +9,7 @@ const props = defineProps({
     libraries: Array,
     library: Object,
     inventory: Object,
+    usage: Object,
     sizes: Array,
     masterUrl: String,
     indexUrl: String,
@@ -155,19 +156,20 @@ function action(name, extra = {}) {
 }
 
 function deleteResolution(size) {
-    const message = size.quantity > 0
-        ? `Delete ${size.width} x ${size.height}? `
-          + `This resolution is required by `
-          + `${size.quantity} configured phone(s). `
-          + `You may need to regenerate it later.`
-        : `Delete unused ${size.width} x ${size.height} resolution?`
+    if (size.assigned_quantity > 0) {
+        window.alert(
+            'This resolution is assigned to configured phones.'
+        )
+        return
+    }
 
-    if (!window.confirm(message)) return
+    if (!window.confirm(
+        `Delete unused ${size.width} x ${size.height} resolution?`
+    )) return
 
     action('delete_size', {
         width: size.width,
         height: size.height,
-        confirm_in_use: size.quantity > 0 ? 1 : 0,
     })
 }
 
@@ -336,6 +338,78 @@ async function copyUrl(url) {
 
         </section>
 
+        <!-- FSPBX_WALLPAPER_USAGE_V1 -->
+        <section v-if="library && usage && (
+                     activeTab === 'library' ||
+                     activeTab === 'resolutions'
+                 )"
+                 class="wm-panel space-y-3">
+
+            <h2 class="text-lg font-semibold">
+                Wallpaper Usage — {{ library.name }}
+            </h2>
+
+            <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+
+                <div>
+                    <p class="text-sm text-gray-500">
+                        Assigned Phones
+                    </p>
+                    <p class="text-2xl font-semibold text-green-700">
+                        {{ usage.assigned }}
+                    </p>
+                </div>
+
+                <div>
+                    <p class="text-sm text-gray-500">
+                        Global Inheritance
+                    </p>
+                    <p class="text-2xl font-semibold">
+                        {{ usage.global }}
+                    </p>
+                </div>
+
+                <div>
+                    <p class="text-sm text-gray-500">
+                        Customer Inheritance
+                    </p>
+                    <p class="text-2xl font-semibold">
+                        {{ usage.customer }}
+                    </p>
+                </div>
+
+                <div>
+                    <p class="text-sm text-gray-500">
+                        Individual Assignments
+                    </p>
+                    <p class="text-2xl font-semibold">
+                        {{ usage.device }}
+                    </p>
+                </div>
+
+            </div>
+
+            <p v-if="usage.unknown"
+               class="text-sm text-amber-700">
+                {{ usage.unknown }} additional assigned devices
+                require model identification.
+            </p>
+
+            <p v-if="usage.no_display"
+               class="text-sm text-gray-500">
+                {{ usage.no_display }} assigned devices
+                have no supported display.
+            </p>
+
+            <p class="text-xs text-gray-500">
+                Counts reflect configured assignments,
+                including offline phones, not confirmed
+                wallpaper downloads.
+            </p>
+
+        </section>
+        <!-- FSPBX_WALLPAPER_USAGE_V1_END -->
+
         <section v-if="activeTab === 'library' && library"
                  class="wm-panel space-y-4">
 
@@ -461,9 +535,24 @@ async function copyUrl(url) {
                         </span>
                     </div>
 
-                    <p class="text-sm text-gray-500">
-                        {{ size.quantity }} configured phones
-                    </p>
+                    <div class="grid grid-cols-2 gap-2 text-sm">
+                        <div>
+                            <p class="text-gray-500">
+                                Compatible Phones
+                            </p>
+                            <p class="font-semibold">
+                                {{ size.quantity }}
+                            </p>
+                        </div>
+                        <div>
+                            <p class="text-gray-500">
+                                Assigned Phones
+                            </p>
+                            <p class="font-semibold text-green-700">
+                                {{ size.assigned_quantity }}
+                            </p>
+                        </div>
+                    </div>
 
                     <img v-if="size.url"
                          :src="size.url"
@@ -537,7 +626,10 @@ async function copyUrl(url) {
                         <button
                             v-if="size.has_variant"
                             class="wm-button wm-danger"
-                            :disabled="busy"
+                            :disabled="busy || size.assigned_quantity > 0"
+                            :title="size.assigned_quantity > 0
+                                ? 'Resolution is assigned to phones'
+                                : 'Delete unused resolution'"
                             @click="deleteResolution(size)">
                             Delete
                         </button>

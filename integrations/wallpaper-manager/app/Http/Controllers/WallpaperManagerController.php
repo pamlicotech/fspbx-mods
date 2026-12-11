@@ -7,6 +7,7 @@ use App\Services\Wallpaper\ImageService;
 use App\Services\Wallpaper\InventoryService;
 use App\Services\Wallpaper\WallpaperService;
 use App\Services\Wallpaper\WallpaperDefaultService;
+use App\Services\Wallpaper\WallpaperUsageService;
 use App\Services\Auth\PermissionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -115,6 +116,11 @@ class WallpaperManagerController extends Controller
 
         $inventory = $this->inventory($domain);
 
+        // FSPBX_WALLPAPER_USAGE_V1
+        $usage = $library
+            ? app(WallpaperUsageService::class)->summarize($library)
+            : null;
+
         $variants = $library
             ? $library->variants()->get()
             : collect();
@@ -159,6 +165,8 @@ class WallpaperManagerController extends Controller
                     'width' => $size['width'],
                     'height' => $size['height'],
                     'quantity' => $size['quantity'],
+                    'assigned_quantity' =>
+                        $usage['resolutions'][$key]['quantity'] ?? 0,
                     'has_variant' => $variant !== null,
                     'custom_enabled' =>
                         (bool) $variant?->custom_enabled,
@@ -180,6 +188,7 @@ class WallpaperManagerController extends Controller
                     'libraries' => $libraries,
                     'library' => $library,
                     'inventory' => $inventory,
+                    'usage' => $usage,
                     'defaultSettings' => app(
                         WallpaperDefaultService::class
                     )->getDefault($domain),
@@ -430,19 +439,21 @@ class WallpaperManagerController extends Controller
                     break;
 
                 case 'delete_size':
-                    $inventory = $this->inventory($domain);
+                    $usage = app(
+                        WallpaperUsageService::class
+                    )->summarize($library);
+
                     $key = $width . 'x' . $height;
 
                     $quantity = (int) (
-                        $inventory['resolutions'][$key]['quantity']
+                        $usage['resolutions'][$key]['quantity']
                         ?? 0
                     );
 
-                    if ($quantity > 0 &&
-                        !$request->boolean('confirm_in_use')) {
+                    if ($quantity > 0) {
                         throw \Illuminate\Validation\ValidationException::withMessages([
                             'wallpaper' =>
-                                "This resolution is required by {$quantity} configured phones. Confirm deletion first.",
+                                "Cannot delete this resolution. It is assigned to {$quantity} configured phones.",
                         ]);
                     }
 
