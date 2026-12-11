@@ -208,9 +208,29 @@ php artisan route:list --path=wallpaper-manager
 
 echo "===== INSTALLING DATABASE TABLES ====="
 
-php artisan migrate \
-    --path=database/migrations/2026_12_10_100001_create_wallpaper_manager_tables.php \
-    --force
+for MIGRATION in "$PKG"/database/migrations/*.php; do
+    php artisan migrate \
+        --path="database/migrations/$(basename "$MIGRATION")" \
+        --force
+done
+
+echo "===== INSTALLING FACTORY WALLPAPER ====="
+
+FACTORY="$FSPBX_DIR/resources/wallpaper-manager/factory"
+
+install -d -o root -g root -m 0755 "$FACTORY"
+
+install -o root -g root -m 0644 \
+    "$PKG/assets/wallpapers/default-master.png" \
+    "$FACTORY/default-master.png"
+
+install -o root -g root -m 0644 \
+    "$PKG/assets/wallpapers/default.json" \
+    "$FACTORY/default.json"
+
+sudo -u www-data test -r "$FACTORY/default-master.png"
+
+echo "FACTORY WALLPAPER: INSTALLED"
 
 trap - ERR INT TERM
 
