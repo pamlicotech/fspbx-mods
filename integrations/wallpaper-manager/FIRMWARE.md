@@ -1,6 +1,6 @@
 # Firmware Manager
 
-The Wallpaper Manager installer also installs **Advanced > Firmware Manager**. The device list follows the selected FS PBX domain. It displays the model and last firmware version reported during provisioning. The catalog links to the manufacturers' release resources.
+Choose **9) Firmware Manager** in the master installer, then **1) Install / Upgrade Firmware Manager**. Open **Advanced > Firmware Manager** in FS PBX. The device list follows the selected FS PBX domain. It displays the model and last firmware version reported during provisioning. The catalog links to the manufacturers' release resources.
 
 Upload a custom file with its exact compatible models, version, and optional source link. Custom releases belong to the active domain. System releases are available to every domain. Multiple models can share a release, and identical file contents share one SHA-256-addressed artifact. Files are stored on Laravel's local disk. Phones download them over HTTPS using the public link in the catalog.
 

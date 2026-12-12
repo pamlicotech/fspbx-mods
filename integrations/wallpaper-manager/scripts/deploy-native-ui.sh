@@ -7,6 +7,12 @@ PKG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
 
 BUILD="${1:?Staged build directory required}"
+MODULE="${2:-wallpaper}"
+
+case "$MODULE" in
+    wallpaper|firmware|both) ;;
+    *) echo "Unknown module: $MODULE"; exit 1 ;;
+esac
 
 LIVE="$(readlink -f "$FSPBX_DIR/public/storage/vite")"
 
@@ -41,13 +47,14 @@ fi
 
 test -f "$BUILD/manifest.json"
 test -f "$LIVE/manifest.json"
-test -f "$FSPBX_DIR/$CONTROLLER"
-
-php -l "$PKG/$CONTROLLER"
+if [[ "$MODULE" != firmware ]]; then
+    test -f "$FSPBX_DIR/$CONTROLLER"
+    php -l "$PKG/$CONTROLLER"
+fi
 
 echo "===== VALIDATING MANIFEST ====="
 
-python3 - "$LIVE" "$BUILD" <<'PY'
+python3 - "$LIVE" "$BUILD" "$MODULE" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -78,11 +85,16 @@ if missing:
         ", ".join(sorted(missing))
     )
 
-if not any(
-    "WallpaperManager.vue" in key
-    for key in new
-):
-    raise SystemExit("Wallpaper Manager entry missing.")
+module = sys.argv[3]
+pages = {
+    "wallpaper": ["WallpaperManager.vue"],
+    "firmware": ["FirmwareManager.vue"],
+    "both": ["WallpaperManager.vue", "FirmwareManager.vue"],
+}
+
+for page in pages[module]:
+    if not any(key.endswith("/" + page) for key in new):
+        raise SystemExit(f"Missing frontend entry: {page}")
 
 for entry in new.values():
     for name in (
@@ -105,8 +117,10 @@ mkdir -p "$BACKUP"
 cp -a "$LIVE/manifest.json" \
     "$BACKUP/manifest.json"
 
-cp -a "$FSPBX_DIR/$CONTROLLER" \
-    "$BACKUP/WallpaperManagerController.php"
+if [[ "$MODULE" != firmware ]]; then
+    cp -a "$FSPBX_DIR/$CONTROLLER" \
+        "$BACKUP/WallpaperManagerController.php"
+fi
 
 echo "Backup: $BACKUP"
 
@@ -124,11 +138,13 @@ rollback() {
     mv -f "$LIVE/.manifest-rollback.json" \
         "$LIVE/manifest.json"
 
-    cp -a "$BACKUP/WallpaperManagerController.php" \
-        "$FSPBX_DIR/$CONTROLLER.rollback"
+    if [[ "$MODULE" != firmware ]]; then
+        cp -a "$BACKUP/WallpaperManagerController.php" \
+            "$FSPBX_DIR/$CONTROLLER.rollback"
 
-    mv -f "$FSPBX_DIR/$CONTROLLER.rollback" \
-        "$FSPBX_DIR/$CONTROLLER"
+        mv -f "$FSPBX_DIR/$CONTROLLER.rollback" \
+            "$FSPBX_DIR/$CONTROLLER"
+    fi
 
     cd "$FSPBX_DIR"
 
@@ -211,22 +227,26 @@ install \
 mv -f "$LIVE/.manifest-new.json" \
     "$LIVE/manifest.json"
 
-echo "===== DEPLOYING CONTROLLER ====="
+if [[ "$MODULE" != firmware ]]; then
+    echo "===== DEPLOYING CONTROLLER ====="
 
-install -m 0644 \
-    "$PKG/$CONTROLLER" \
-    "$FSPBX_DIR/$CONTROLLER.new"
+    install -m 0644 \
+        "$PKG/$CONTROLLER" \
+        "$FSPBX_DIR/$CONTROLLER.new"
 
-php -l "$FSPBX_DIR/$CONTROLLER.new"
+    php -l "$FSPBX_DIR/$CONTROLLER.new"
 
-mv -f "$FSPBX_DIR/$CONTROLLER.new" \
-    "$FSPBX_DIR/$CONTROLLER"
+    mv -f "$FSPBX_DIR/$CONTROLLER.new" \
+        "$FSPBX_DIR/$CONTROLLER"
+fi
 
 cd "$FSPBX_DIR"
 
 php artisan view:clear
 
-php artisan route:list --path=wallpaper-manager
+if [[ "$MODULE" != firmware ]]; then
+    php artisan route:list --path=wallpaper-manager
+fi
 
 sudo -u www-data test -r "$LIVE/manifest.json"
 
@@ -234,11 +254,13 @@ trap - ERR INT TERM
 
 echo
 echo "=========================================="
-echo "NATIVE WALLPAPER UI DEPLOYED"
+echo "NATIVE UI DEPLOYED"
 echo "=========================================="
 echo "Backup: $BACKUP"
-echo "Native interface: /wallpaper-manager?native=1"
-echo "Legacy interface: /wallpaper-manager"
+if [[ "$MODULE" != firmware ]]; then
+    echo "Native interface: /wallpaper-manager?native=1"
+    echo "Legacy interface: /wallpaper-manager"
+fi
 echo "Database unchanged."
 echo "Telephone provisioning unchanged."
 echo "FreeSWITCH was not restarted."

@@ -10,6 +10,7 @@ from datetime import datetime
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--apply", action="store_true")
+parser.add_argument("--module", choices=("wallpaper", "firmware", "both"), default="both")
 args = parser.parse_args()
 
 root = Path(
@@ -41,6 +42,9 @@ for module, title, uri in [
     ("WALLPAPER", "Wallpaper Manager", "/wallpaper-manager"),
     ("FIRMWARE", "Firmware Manager", "/firmware-manager"),
 ]:
+    if args.module not in ("both", module.lower()):
+        continue
+
     marker = f"// FSPBX_{module}_MENU_V1"
     if marker in updated:
         print(f"{title} menu already installed.")

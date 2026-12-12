@@ -44,5 +44,3 @@ Route::middleware(['auth'])
         )->name('save');
     });
 // FSPBX_DEVICE_WALLPAPER_ROUTES_END
-
-require __DIR__ . '/firmware-manager.php';

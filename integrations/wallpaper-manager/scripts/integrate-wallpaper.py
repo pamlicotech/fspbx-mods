@@ -8,6 +8,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--apply", action="store_true")
+parser.add_argument("--module", choices=("wallpaper", "firmware", "both"), default="both")
 args = parser.parse_args()
 
 pkg = Path(__file__).resolve().parent.parent
@@ -54,10 +55,13 @@ target = root / relative
 source = (pkg / relative).read_text()
 content = target.read_text()
 
-for marker, label in [
-    ("// FSPBX_WALLPAPER_MANAGER_PROVISION_V1", "Wallpaper provisioning"),
-    ("// FSPBX_FIRMWARE_MANAGER_PROVISION_V1", "Firmware provisioning"),
+for module, marker, label in [
+    ("wallpaper", "// FSPBX_WALLPAPER_MANAGER_PROVISION_V1", "Wallpaper provisioning"),
+    ("firmware", "// FSPBX_FIRMWARE_MANAGER_PROVISION_V1", "Firmware provisioning"),
 ]:
+    if args.module not in ("both", module):
+        continue
+
     endmarker = marker + "_END"
     block = extract_block(source, marker + "\n", endmarker)
 
@@ -74,70 +78,71 @@ for marker, label in [
     else:
         raise SystemExit(f"Existing {label.lower()} patch differs.")
 
-# Device configuration form
+if args.module != "firmware":
+    # Device configuration form
 
-relative = Path(
-    "resources/js/Pages/components/forms/UpdateDeviceForm.vue"
-)
-
-target = root / relative
-source = (pkg / relative).read_text()
-content = target.read_text()
-original = content
-
-marker = "<!-- FSPBX_WALLPAPER_DEVICE_TAB -->"
-
-start = source.rfind("\n", 0, source.index(marker)) + 1
-finish = source.index("/>", start) + 2
-tab = source[start:finish] + "\n"
-
-anchor = next(
-    line for line in content.splitlines(keepends=True)
-    if '<FormTab name="advanced"' in line
-)
-
-if marker not in content:
-    content = insert_once(content, anchor, tab)
-elif tab.strip() not in content:
-    raise SystemExit("Existing wallpaper tab differs.")
-
-start = source.index('<StaticElement name="wallpaper_panel">')
-start = source.rfind("\n", 0, start) + 1
-
-finish = source.index("</StaticElement>", start)
-finish += len("</StaticElement>")
-
-panel = source[start:finish] + "\n\n"
-
-anchor = next(
-    line for line in content.splitlines(keepends=True)
-    if '<StaticElement name="h4"' in line
-)
-
-if '<StaticElement name="wallpaper_panel">' not in content:
-    content = insert_once(content, anchor, panel)
-elif panel.strip() not in content:
-    raise SystemExit("Existing wallpaper panel differs.")
-
-import_line = "import DeviceWallpaper from '../DeviceWallpaper.vue'"
-
-if import_line not in content:
-    content = insert_once(
-        content,
-        "<script setup>\n",
-        ""
-    )
-    content = content.replace(
-        "<script setup>\n",
-        "<script setup>\n" + import_line + "\n\n",
-        1
+    relative = Path(
+        "resources/js/Pages/components/forms/UpdateDeviceForm.vue"
     )
 
-if content != original:
-    changes[target] = content
-    print("Device wallpaper integration: READY")
-else:
-    print("Device wallpaper integration: ALREADY INSTALLED")
+    target = root / relative
+    source = (pkg / relative).read_text()
+    content = target.read_text()
+    original = content
+
+    marker = "<!-- FSPBX_WALLPAPER_DEVICE_TAB -->"
+
+    start = source.rfind("\n", 0, source.index(marker)) + 1
+    finish = source.index("/>", start) + 2
+    tab = source[start:finish] + "\n"
+
+    anchor = next(
+        line for line in content.splitlines(keepends=True)
+        if '<FormTab name="advanced"' in line
+    )
+
+    if marker not in content:
+        content = insert_once(content, anchor, tab)
+    elif tab.strip() not in content:
+        raise SystemExit("Existing wallpaper tab differs.")
+
+    start = source.index('<StaticElement name="wallpaper_panel">')
+    start = source.rfind("\n", 0, start) + 1
+
+    finish = source.index("</StaticElement>", start)
+    finish += len("</StaticElement>")
+
+    panel = source[start:finish] + "\n\n"
+
+    anchor = next(
+        line for line in content.splitlines(keepends=True)
+        if '<StaticElement name="h4"' in line
+    )
+
+    if '<StaticElement name="wallpaper_panel">' not in content:
+        content = insert_once(content, anchor, panel)
+    elif panel.strip() not in content:
+        raise SystemExit("Existing wallpaper panel differs.")
+
+    import_line = "import DeviceWallpaper from '../DeviceWallpaper.vue'"
+
+    if import_line not in content:
+        content = insert_once(
+            content,
+            "<script setup>\n",
+            ""
+        )
+        content = content.replace(
+            "<script setup>\n",
+            "<script setup>\n" + import_line + "\n\n",
+            1
+        )
+
+    if content != original:
+        changes[target] = content
+        print("Device wallpaper integration: READY")
+    else:
+        print("Device wallpaper integration: ALREADY INSTALLED")
 
 # Validate all prepared PHP files before writing.
 

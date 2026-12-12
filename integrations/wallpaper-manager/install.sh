@@ -5,15 +5,25 @@ set -Eeuo pipefail
 PKG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
 APPLY=false
+MODULE="${2:-both}"
+WALLPAPER=false
+FIRMWARE=false
 
 case "${1:---dry-run}" in
     --apply) APPLY=true ;;
     --dry-run) APPLY=false ;;
-    *) echo "Usage: $0 [--dry-run|--apply]"; exit 1 ;;
+    *) echo "Usage: $0 [--dry-run|--apply] [wallpaper|firmware|both]"; exit 1 ;;
+esac
+
+case "$MODULE" in
+    wallpaper) WALLPAPER=true; TITLE="Wallpaper Manager" ;;
+    firmware) FIRMWARE=true; TITLE="Firmware Manager" ;;
+    both) WALLPAPER=true; FIRMWARE=true; TITLE="Wallpaper & Firmware Managers" ;;
+    *) echo "Unknown module: $MODULE"; exit 1 ;;
 esac
 
 echo "=========================================="
-echo "FSPBX Wallpaper & Firmware Managers"
+echo "FSPBX $TITLE"
 echo "Pamlico Tech Solutions"
 echo "Version: $(cat "$PKG/VERSION")"
 echo "=========================================="
@@ -37,21 +47,50 @@ fi
 
 echo "FSPBX VERSION: PASSED"
 
-php -r '
+if $WALLPAPER; then
+    php -r '
 if (!extension_loaded("gd")) {
     fwrite(STDERR, "PHP GD missing.\n");
     exit(1);
 }
 echo "PHP GD: PASSED\n";
 '
+fi
 
-mapfile -t FILES < <(
+FOOTPRINT_MARKERS="FSPBX_WALLPAPER_MANAGER_V1|FSPBX_FIRMWARE_MANAGER_V1"
+ROUTE_FILE="$FSPBX_DIR/routes/web.php"
+LEGACY_FIRMWARE_INCLUDE="require __DIR__ . '/firmware-manager.php';"
+
+mapfile -t PACKAGE_FILES < <(
     cd "$PKG"
-    find app config database/migrations resources/views routes \
+    find app config database/migrations resources/views resources/js routes \
         -type f \
         ! -path 'app/Http/Controllers/ProvisioningController.php' \
+        ! -path 'resources/js/Pages/components/forms/UpdateDeviceForm.vue' \
         | sort
 )
+
+FILES=()
+FRONTEND_FILES=()
+for FILE in "${PACKAGE_FILES[@]}"; do
+    case "$FILE" in
+        app/Services/Wallpaper/WallpaperSyncService.php)
+            ;;
+        app/Http/Controllers/FirmwareManagerController.php|app/Services/Firmware/*|\
+        config/phone-firmware-sources.php|database/migrations/*_firmware_*.php|\
+        resources/js/Pages/FirmwareManager.vue|routes/firmware-manager.php)
+            "$FIRMWARE" || continue
+            ;;
+        *)
+            "$WALLPAPER" || continue
+            ;;
+    esac
+
+    case "$FILE" in
+        resources/js/*) FRONTEND_FILES+=("$FILE") ;;
+        *) FILES+=("$FILE") ;;
+    esac
+done
 
 echo "===== VALIDATING APPLICATION FILES ====="
 
@@ -61,7 +100,7 @@ for FILE in "${FILES[@]}"; do
     fi
 done
 
-is_wallpaper_owned() {
+is_module_owned() {
     case "$1" in
         app/Http/Controllers/WallpaperManagerController.php|\
         app/Http/Controllers/DeviceWallpaperController.php|\
@@ -87,11 +126,11 @@ echo "===== CHECKING FILE COLLISIONS ====="
 for FILE in "${FILES[@]}"; do
     if [[ -e "$FSPBX_DIR/$FILE" || -L "$FSPBX_DIR/$FILE" ]]; then
         if ! cmp -s "$PKG/$FILE" "$FSPBX_DIR/$FILE"; then
-            if is_wallpaper_owned "$FILE" &&
+            if is_module_owned "$FILE" &&
                 [[ ! -L "$FSPBX_DIR/$FILE" ]] &&
-                grep -q "FSPBX_WALLPAPER_MANAGER_V1"                     "$FSPBX_DIR/routes/web.php"
+                grep -qE "$FOOTPRINT_MARKERS" "$ROUTE_FILE"
             then
-                echo "Wallpaper upgrade: $FILE"
+                echo "Module upgrade: $FILE"
             else
                 echo "File collision: $FILE"
                 echo "Installation aborted."
@@ -103,21 +142,34 @@ done
 
 echo "FILE COLLISION CHECK: PASSED"
 
-ROUTE_FILE="$FSPBX_DIR/routes/web.php"
-
 if [[ ! -f "$ROUTE_FILE" ]]; then
     echo "FSPBX web routes not found."
     exit 1
 fi
 
-MARKER="FSPBX_WALLPAPER_MANAGER_V1"
+ROUTE_MODULES=()
+if $WALLPAPER; then
+    ROUTE_MODULES+=(wallpaper)
+fi
 
-if ! grep -q "$MARKER" "$ROUTE_FILE"; then
-    if grep -qE '^[[:space:]]*\?>' "$ROUTE_FILE"; then
+LEGACY_FIRMWARE=false
+if grep -qF "$LEGACY_FIRMWARE_INCLUDE" "$FSPBX_DIR/routes/wallpaper-manager.php" 2>/dev/null; then
+    LEGACY_FIRMWARE=true
+fi
+
+# A wallpaper upgrade removes the legacy nested firmware route include.
+if { $FIRMWARE && ! $LEGACY_FIRMWARE; } || { $WALLPAPER && $LEGACY_FIRMWARE; }; then
+    ROUTE_MODULES+=(firmware)
+fi
+
+for ROUTE_MODULE in "${ROUTE_MODULES[@]}"; do
+    MARKER="FSPBX_${ROUTE_MODULE^^}_MANAGER_V1"
+    if ! grep -qF "$MARKER" "$ROUTE_FILE" &&
+        grep -qE '^[[:space:]]*\?>' "$ROUTE_FILE"; then
         echo "Unexpected PHP closing tag in web routes."
         exit 1
     fi
-fi
+done
 
 echo "ROUTE CHECK: PASSED"
 
@@ -125,11 +177,11 @@ echo "===== SOURCE INTEGRATION PREFLIGHT ====="
 
 export FSPBX_DIR
 
-python3 "$PKG/scripts/integrate-wallpaper.py"
+python3 "$PKG/scripts/integrate-wallpaper.py" --module "$MODULE"
 
 echo "===== MENU PREFLIGHT ====="
 
-python3 "$PKG/scripts/install-menu.py"
+python3 "$PKG/scripts/install-menu.py" --module "$MODULE"
 
 echo "===== FRONTEND REQUIREMENTS ====="
 
@@ -146,23 +198,8 @@ echo "FRONTEND REQUIREMENTS: PASSED"
 
 echo "===== APPLICATION FILES ====="
 
-printf '%s\n' "${FILES[@]}"
-
+printf '%s\n' "${FILES[@]}" "${FRONTEND_FILES[@]}"
 echo
-echo "Public image directory:"
-echo "$FSPBX_DIR/public/wallpapers"
-
-echo
-echo "Database tables:"
-echo "  wallpaper_libraries"
-echo "  wallpaper_variants"
-echo "  wallpaper_display_profiles"
-echo "  phone_firmware_releases"
-echo "  phone_firmware_defaults"
-echo "  phone_firmware_overrides"
-
-echo
-echo "Wallpaper and firmware provisioning will be integrated."
 echo "FreeSWITCH will not be restarted."
 
 if [[ "$APPLY" != true ]]; then
@@ -199,8 +236,7 @@ cp -a "$FSPBX_DIR/public/storage/vite/manifest.json" \
 
 for FILE in \
     app/Providers/AppServiceProvider.php \
-    app/Http/Controllers/ProvisioningController.php \
-    resources/js/Pages/components/forms/UpdateDeviceForm.vue
+    app/Http/Controllers/ProvisioningController.php
 do
     cp --parents -a "$FILE" "$BACKUP/"
 done
@@ -220,16 +256,15 @@ backup_file() {
     fi
 }
 
-while IFS= read -r FILE; do
+for FILE in "${FRONTEND_FILES[@]}"; do
     backup_file "$FILE"
-done < <(
-    cd "$PKG"
-    find resources/js -type f \
-        ! -path '*/forms/UpdateDeviceForm.vue'
-)
+done
 
-backup_file "resources/wallpaper-manager/factory/default-master.png"
-backup_file "resources/wallpaper-manager/factory/default.json"
+if $WALLPAPER; then
+    cp --parents -a resources/js/Pages/components/forms/UpdateDeviceForm.vue "$BACKUP/"
+    backup_file "resources/wallpaper-manager/factory/default-master.png"
+    backup_file "resources/wallpaper-manager/factory/default.json"
+fi
 
 rollback() {
     local RESULT="$1"
@@ -283,7 +318,7 @@ for FILE in "${FILES[@]}"; do
 
     elif ! cmp -s "$PKG/$FILE" "$FSPBX_DIR/$FILE"; then
 
-        if ! is_wallpaper_owned "$FILE"; then
+        if ! is_module_owned "$FILE"; then
             echo "Unsafe upgrade rejected: $FILE"
             false
         fi
@@ -300,30 +335,23 @@ for FILE in "${FILES[@]}"; do
     fi
 done
 
-install -d \
-    -o www-data -g www-data -m 0755 \
-    "$FSPBX_DIR/public/wallpapers"
-
-if ! grep -q "$MARKER" "$ROUTE_FILE"; then
-
-    cat >> "$ROUTE_FILE" <<'PHP'
-
-// FSPBX_WALLPAPER_MANAGER_V1
-require __DIR__ . '/wallpaper-manager.php';
-// FSPBX_WALLPAPER_MANAGER_V1_END
-PHP
-
-fi
+for ROUTE_MODULE in "${ROUTE_MODULES[@]}"; do
+    MARKER="FSPBX_${ROUTE_MODULE^^}_MANAGER_V1"
+    if ! grep -qF "$MARKER" "$ROUTE_FILE"; then
+        printf "\n// %s\nrequire __DIR__ . '/%s-manager.php';\n// %s_END\n" \
+            "$MARKER" "$ROUTE_MODULE" "$MARKER" >> "$ROUTE_FILE"
+    fi
+done
 
 php -l "$ROUTE_FILE"
 
-echo "===== INTEGRATING WALLPAPER SOURCE ====="
+echo "===== INTEGRATING PROVISIONING SOURCE ====="
 
-python3 "$PKG/scripts/integrate-wallpaper.py" --apply
+python3 "$PKG/scripts/integrate-wallpaper.py" --module "$MODULE" --apply
 
 echo "===== INSTALLING MENU ====="
 
-python3 "$PKG/scripts/install-menu.py" --apply
+python3 "$PKG/scripts/install-menu.py" --module "$MODULE" --apply
 
 echo "===== CLEARING APPLICATION CACHES ====="
 
@@ -333,45 +361,48 @@ php artisan view:clear
 
 echo "===== VERIFYING ROUTES ====="
 
-php artisan route:list --path=wallpaper-manager
-php artisan route:list --name=firmware-manager
+if $WALLPAPER; then
+    php artisan route:list --path=wallpaper-manager
+fi
+
+if $FIRMWARE || $LEGACY_FIRMWARE; then
+    php artisan route:list --name=firmware-manager
+fi
 
 echo "===== INSTALLING DATABASE TABLES ====="
 
-for MIGRATION in "$PKG"/database/migrations/*.php; do
-    php artisan migrate \
-        --path="database/migrations/$(basename "$MIGRATION")" \
-        --force
+for FILE in "${FILES[@]}"; do
+    if [[ "$FILE" == database/migrations/*.php ]]; then
+        php artisan migrate --path="$FILE" --force
+    fi
 done
 
-echo "===== INSTALLING FACTORY WALLPAPER ====="
+if $WALLPAPER; then
+    echo "===== INSTALLING FACTORY WALLPAPER ====="
 
-FACTORY="$FSPBX_DIR/resources/wallpaper-manager/factory"
+    FACTORY="$FSPBX_DIR/resources/wallpaper-manager/factory"
 
-install -d -o root -g root -m 0755 "$FACTORY"
+    install -d -o www-data -g www-data -m 0755 "$FSPBX_DIR/public/wallpapers"
+    install -d -o root -g root -m 0755 "$FACTORY"
 
-install -o root -g root -m 0644 \
-    "$PKG/assets/wallpapers/default-master.png" \
-    "$FACTORY/default-master.png"
+    install -o root -g root -m 0644 \
+        "$PKG/assets/wallpapers/default-master.png" \
+        "$FACTORY/default-master.png"
 
-install -o root -g root -m 0644 \
-    "$PKG/assets/wallpapers/default.json" \
-    "$FACTORY/default.json"
+    install -o root -g root -m 0644 \
+        "$PKG/assets/wallpapers/default.json" \
+        "$FACTORY/default.json"
 
-sudo -u www-data test -r "$FACTORY/default-master.png"
+    sudo -u www-data test -r "$FACTORY/default-master.png"
 
-echo "FACTORY WALLPAPER: INSTALLED"
+    echo "FACTORY WALLPAPER: INSTALLED"
+fi
 
 echo "===== INSTALLING FRONTEND SOURCE ====="
 
-while IFS= read -r FILE; do
-    install -D -o root -g root -m 0644 \
-        "$PKG/$FILE" "$FSPBX_DIR/$FILE"
-done < <(
-    cd "$PKG"
-    find resources/js -type f \
-        ! -path '*/forms/UpdateDeviceForm.vue'
-)
+for FILE in "${FRONTEND_FILES[@]}"; do
+    install -D -o root -g root -m 0644 "$PKG/$FILE" "$FSPBX_DIR/$FILE"
+done
 
 echo "===== COMPILING FRONTEND ====="
 
@@ -393,7 +424,7 @@ echo "FRONTEND BUILD: PASSED"
 echo "===== DEPLOYING FRONTEND ====="
 
 WALLPAPER_INSTALL_LOCK_HELD=1 \
-    bash "$PKG/scripts/deploy-native-ui.sh" "$BUILD_DIR"
+    bash "$PKG/scripts/deploy-native-ui.sh" "$BUILD_DIR" "$MODULE"
 
 echo "FRONTEND DEPLOYMENT: PASSED"
 
@@ -403,10 +434,13 @@ trap - ERR INT TERM
 
 echo
 echo "=========================================="
-echo "WALLPAPER & FIRMWARE MANAGERS INSTALLATION COMPLETE"
+echo "${TITLE^^} INSTALLATION COMPLETE"
 echo "=========================================="
 echo "Backup: $BACKUP"
-echo "Application path: /wallpaper-manager"
-echo "Firmware Manager: /firmware-manager"
-echo "Automatic wallpaper provisioning: Integrated"
+if $WALLPAPER; then
+    echo "Wallpaper Manager: /wallpaper-manager"
+fi
+if $FIRMWARE; then
+    echo "Firmware Manager: /firmware-manager"
+fi
 echo "FreeSWITCH was not restarted."

@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
 
@@ -86,13 +86,14 @@ check_compatibility() {
     check_all
 }
 
-wallpaper_menu() {
+manager_menu() {
+    local title="$1" module="$2"
     while true; do
         header
 
-        echo "Wallpaper & Firmware Managers"
+        echo "$title"
         echo "------------------------------------------------"
-        echo "1) Install / Upgrade Wallpaper & Firmware Managers"
+        echo "1) Install / Upgrade $title"
         echo "2) Dry Run / Validate Installation"
         echo "3) Check Compatibility"
         echo "0) Return to Main Menu"
@@ -102,10 +103,10 @@ wallpaper_menu() {
 
         case "$choice" in
             1)
-                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --apply || echo "Installation failed."
+                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --apply "$module" || echo "Installation failed."
                 ;;
             2)
-                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --dry-run || echo "Validation failed."
+                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --dry-run "$module" || echo "Validation failed."
                 ;;
             3)
                 check_mod "integrations/wallpaper-manager" || echo "Compatibility check failed."
@@ -134,7 +135,8 @@ menu() {
         echo "5) Check FSPBX Compatibility"
         echo "6) Uninstall / Rollback"
         echo "7) Mobile App Self-Service"
-        echo "8) Wallpaper & Firmware Managers"
+        echo "8) Wallpaper Manager"
+        echo "9) Firmware Manager"
         echo "0) Exit"
         echo
 
@@ -167,7 +169,10 @@ menu() {
                 bash "$REPO_DIR/integrations/mobile-app-self-service/menu.sh"
                 ;;
             8)
-                wallpaper_menu
+                manager_menu "Wallpaper Manager" wallpaper
+                ;;
+            9)
+                manager_menu "Firmware Manager" firmware
                 ;;
             0)
                 exit 0
