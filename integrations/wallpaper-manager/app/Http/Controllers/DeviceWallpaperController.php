@@ -5,11 +5,13 @@ namespace App\Http\Controllers;
 use App\Models\Wallpaper\WallpaperLibrary;
 use App\Services\Wallpaper\ImageService;
 use App\Services\Wallpaper\InventoryService;
+use App\Services\Wallpaper\WallpaperDefaultService;
 use App\Services\Wallpaper\WallpaperService;
 use App\Services\Auth\PermissionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 
 class DeviceWallpaperController extends Controller
 {
@@ -40,12 +42,17 @@ class DeviceWallpaperController extends Controller
                 '=',
                 'p.template_uuid'
             )
+            ->leftJoin('wallpaper_device_assignments as a', function ($join) {
+                $join->on('a.device_uuid', '=', 'd.device_uuid')
+                    ->on('a.domain_uuid', '=', 'd.domain_uuid');
+            })
             ->where('d.device_uuid', $deviceUuid)
             ->select(
                 'd.device_uuid',
                 'd.domain_uuid',
                 'd.device_vendor',
                 'd.device_model',
+                'a.model_override',
                 'd.device_provisioned_agent',
                 'p.name as template_name'
             )
@@ -65,11 +72,11 @@ class DeviceWallpaperController extends Controller
         return $device;
     }
 
-    private function identify(object $device): array
+    private function inventory(): InventoryService
     {
-        return (new InventoryService(
+        return new InventoryService(
             config('phone-display-profiles', [])
-        ))->identify((array) $device);
+        );
     }
 
     private function libraries(object $device)
@@ -100,7 +107,8 @@ class DeviceWallpaperController extends Controller
             $request, $deviceUuid
         );
 
-        $info = $this->identify($device);
+        $inventory = $this->inventory();
+        $info = $inventory->identify((array) $device);
 
         $resolution = $info['resolution'];
 
@@ -158,7 +166,7 @@ class DeviceWallpaperController extends Controller
 
         // FSPBX_WALLPAPER_DEVICE_PREVIEW_V1
         $defaults = app(
-            \App\Services\Wallpaper\WallpaperDefaultService::class
+            WallpaperDefaultService::class
         );
 
         $customer = $defaults->getDefault(
@@ -190,8 +198,16 @@ class DeviceWallpaperController extends Controller
             'inherited_preview' => $inheritedPreview,
             'device_uuid' => $deviceUuid,
             'phone' => $info,
+            'automatic_phone' => $inventory->identify(array_replace(
+                (array) $device,
+                ['model_override' => null]
+            )),
+            'display_models' => (object) $inventory->modelsForVendor(
+                (string) $device->device_vendor
+            ),
             'libraries' => $libraries,
             'assignment' => [
+                'model_override' => $device->model_override,
                 'mode' => $assignment?->mode
                     ?? 'inherit',
                 'library_uuid' =>
@@ -209,15 +225,26 @@ class DeviceWallpaperController extends Controller
             $request, $deviceUuid
         );
 
+        $inventory = $this->inventory();
+        $models = $inventory->modelsForVendor((string) $device->device_vendor);
+
         $data = $request->validate([
+            'model_override' => ['nullable', 'string', Rule::in(array_keys($models))],
             'mode' => 'required|in:inherit,library,unmanaged',
             'library_uuid' =>
                 'nullable|required_if:mode,library|uuid',
         ]);
 
-        $info = $this->identify($device);
+        $modelOverride = array_key_exists('model_override', $data)
+            ? $data['model_override']
+            : $device->model_override;
+        $info = $inventory->identify(array_replace(
+            (array) $device,
+            ['model_override' => $modelOverride]
+        ));
 
         $libraryUuid = null;
+        $library = null;
 
         if ($data['mode'] === 'library') {
             abort_unless(
@@ -230,6 +257,15 @@ class DeviceWallpaperController extends Controller
                 ->whereKey($data['library_uuid'])
                 ->firstOrFail();
 
+            $libraryUuid = $library->library_uuid;
+        } elseif ($data['mode'] === 'inherit' &&
+            ($modelOverride !== null || $device->model_override !== null)
+        ) {
+            $library = app(WallpaperDefaultService::class)
+                ->resolveInherited((string) $device->domain_uuid)['library'];
+        }
+
+        if ($library && $info['status'] === 'identified') {
             [$width, $height] = $info['resolution'];
 
             try {
@@ -246,15 +282,13 @@ class DeviceWallpaperController extends Controller
                     'Unable to generate wallpaper. Check the selected library.'
                 );
             }
-
-            $libraryUuid = $library->library_uuid;
         }
 
         DB::transaction(function () use (
-            $request,
             $device,
             $deviceUuid,
             $data,
+            $modelOverride,
             $libraryUuid
         ) {
             $current = DB::table('v_devices')
@@ -265,9 +299,10 @@ class DeviceWallpaperController extends Controller
             abort_unless(
                 $current &&
                 (string) $current->domain_uuid ===
-                (string) $device->domain_uuid,
+                (string) $device->domain_uuid &&
+                $current->device_vendor === $device->device_vendor,
                 409,
-                'Device account changed. Reload the editor.'
+                'Device account or vendor changed. Reload the editor.'
             );
 
             $existing = DB::table(
@@ -284,6 +319,7 @@ class DeviceWallpaperController extends Controller
                     'domain_uuid' => $device->domain_uuid,
                     'library_uuid' => $libraryUuid,
                     'mode' => $data['mode'],
+                    'model_override' => $modelOverride,
                     'created_at' =>
                         $existing?->created_at ?? now(),
                     'updated_at' => now(),

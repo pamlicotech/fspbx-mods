@@ -167,6 +167,11 @@ class WallpaperDefaultService
             return $this->result('missing');
         }
 
+        return $this->resolveInherited($domainUuid);
+    }
+
+    public function resolveInherited(string $domainUuid): array
+    {
         $customer = $this->getDefault($domainUuid);
 
         if ($customer['mode'] === 'unmanaged') {

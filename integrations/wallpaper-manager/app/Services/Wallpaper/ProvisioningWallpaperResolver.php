@@ -4,6 +4,7 @@ namespace App\Services\Wallpaper;
 
 use App\Models\Devices;
 use App\Models\ProvisioningTemplate;
+use Illuminate\Support\Facades\DB;
 
 class ProvisioningWallpaperResolver
 {
@@ -41,7 +42,13 @@ class ProvisioningWallpaperResolver
             config('phone-display-profiles', [])
         );
 
+        $modelOverride = DB::table('wallpaper_device_assignments')
+            ->where('device_uuid', $device->device_uuid)
+            ->where('domain_uuid', $device->domain_uuid)
+            ->value('model_override');
+
         $phone = $inventory->identify([
+            'model_override' => $modelOverride,
             'device_vendor' => $device->device_vendor,
             'device_model' => $device->device_model,
             'device_provisioned_agent' =>

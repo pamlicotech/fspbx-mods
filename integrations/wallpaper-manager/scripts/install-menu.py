@@ -33,40 +33,37 @@ if current != expected:
 
 content = provider.read_text()
 
-marker = "// FSPBX_WALLPAPER_MENU_V1"
-
 anchor = "        Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);"
 
-block = """        // FSPBX_WALLPAPER_MENU_V1
+updated = content
+
+for module, title, uri in [
+    ("WALLPAPER", "Wallpaper Manager", "/wallpaper-manager"),
+    ("FIRMWARE", "Firmware Manager", "/firmware-manager"),
+]:
+    marker = f"// FSPBX_{module}_MENU_V1"
+    if marker in updated:
+        print(f"{title} menu already installed.")
+        continue
+
+    if updated.count(anchor) != 1:
+        raise SystemExit("Expected provider anchor not found exactly once.")
+
+    block = f"""        {marker}
         $this->app->make(\\App\\Support\\ModuleMenuItems::class)
             ->addToAdvanced(
-                'Wallpaper Manager',
-                '/wallpaper-manager',
+                '{title}',
+                '{uri}',
                 'domain_all'
             );
-        // FSPBX_WALLPAPER_MENU_V1_END
+        {marker}_END
 
 """
+    updated = updated.replace(anchor, block + anchor, 1)
+    print(f"Menu: Advanced > {title}")
 
-if marker in content:
-    print("Wallpaper Manager menu already installed.")
+if content == updated:
     raise SystemExit(0)
-
-if content.count(anchor) != 1:
-    raise SystemExit(
-        "Expected provider anchor not found exactly once."
-    )
-
-updated = content.replace(
-    anchor,
-    block + anchor,
-    1
-)
-
-print("FSPBX compatibility: PASSED")
-print("Service provider anchor: PASSED")
-print("Menu: Advanced > Wallpaper Manager")
-print("Permission: domain_all")
 
 with tempfile.NamedTemporaryFile(
     mode="w", suffix=".php", delete=False

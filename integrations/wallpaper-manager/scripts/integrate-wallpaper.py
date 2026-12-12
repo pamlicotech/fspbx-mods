@@ -54,30 +54,25 @@ target = root / relative
 source = (pkg / relative).read_text()
 content = target.read_text()
 
-marker = "// FSPBX_WALLPAPER_MANAGER_PROVISION_V1"
-endmarker = marker + "_END"
+for marker, label in [
+    ("// FSPBX_WALLPAPER_MANAGER_PROVISION_V1", "Wallpaper provisioning"),
+    ("// FSPBX_FIRMWARE_MANAGER_PROVISION_V1", "Firmware provisioning"),
+]:
+    endmarker = marker + "_END"
+    block = extract_block(source, marker + "\n", endmarker)
 
-block = extract_block(
-    source,
-    marker + "\n",
-    endmarker
-)
-
-if marker + "\n" not in content:
-    content = insert_once(
-        content,
-        "            $body = Blade::render($tpl->content, $vars);",
-        block
-    )
-    changes[target] = content
-    print("Provisioning integration: READY")
-elif block.rstrip() in content:
-    print("Provisioning integration: ALREADY INSTALLED")
-else:
-    raise SystemExit("Existing provisioning patch differs.")
-
-if endmarker not in content:
-    raise SystemExit("Incomplete provisioning integration.")
+    if marker + "\n" not in content:
+        content = insert_once(
+            content,
+            "            $body = Blade::render($tpl->content, $vars);",
+            block
+        )
+        changes[target] = content
+        print(f"{label}: READY")
+    elif block.rstrip() in content:
+        print(f"{label}: ALREADY INSTALLED")
+    else:
+        raise SystemExit(f"Existing {label.lower()} patch differs.")
 
 # Device configuration form
 

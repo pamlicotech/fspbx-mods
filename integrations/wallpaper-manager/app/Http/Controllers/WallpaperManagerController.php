@@ -77,9 +77,14 @@ class WallpaperManagerController extends Controller
                 '=',
                 'p.template_uuid'
             )
+            ->leftJoin('wallpaper_device_assignments as a', function ($join) {
+                $join->on('a.device_uuid', '=', 'd.device_uuid')
+                    ->on('a.domain_uuid', '=', 'd.domain_uuid');
+            })
             ->select(
                 'd.device_vendor',
                 'd.device_model',
+                'a.model_override',
                 'd.device_provisioned_agent',
                 'p.name as template_name'
             );

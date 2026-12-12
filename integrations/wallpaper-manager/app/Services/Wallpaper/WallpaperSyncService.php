@@ -12,66 +12,71 @@ class WallpaperSyncService
         string $deviceUuid,
         string $domainUuid
     ): array {
-        $device = Devices::query()
-            ->where('device_uuid', $deviceUuid)
-            ->where('domain_uuid', $domainUuid)
-            ->with('lines')
-            ->first();
-
-        $line = $device?->lines->first();
-
-        if (!$line) {
-            return [
-                'status' => 'no_line',
-                'queued' => 0,
-            ];
-        }
-
-        $registrations = collect(
-            app(FreeswitchEslService::class)
-                ->getAllSipRegistrations()
-        )->filter(function ($reg) use ($line) {
-
-            $parts = explode(
-                '@',
-                (string) ($reg['user'] ?? ''),
-                2
-            );
-
-            if (count($parts) !== 2) {
-                return false;
-            }
-
-            return (string) $line->auth_id === $parts[0]
-                && (string) $line->server_address === $parts[1];
-
-        })->values();
-
-        if ($registrations->isEmpty()) {
-            return [
-                'status' => 'not_registered',
-                'queued' => 0,
-            ];
-        }
-
-        if ($registrations->count() > 1) {
-            return [
-                'status' => 'ambiguous',
-                'queued' => 0,
-            ];
-        }
-
-        $queued = app(DeviceActionService::class)
-            ->scheduleDeviceActions(
-                $registrations,
-                'provision'
-            );
+        $result = $this->dispatch([$deviceUuid], $domainUuid, 'provision');
 
         return [
-            'status' => $queued > 0
-                ? 'queued'
-                : 'unsupported',
-            'queued' => $queued,
+            'status' => match (true) {
+                $result['queued'] > 0 => 'queued',
+                $result['no_line'] > 0 => 'no_line',
+                $result['not_registered'] > 0 => 'not_registered',
+                $result['ambiguous'] > 0 => 'ambiguous',
+                default => 'unsupported',
+            },
+            'queued' => $result['queued'],
         ];
+    }
+
+    public function dispatch(array $deviceUuids, string $domainUuid, string $action): array
+    {
+        $devices = Devices::query()
+            ->where('domain_uuid', $domainUuid)
+            ->whereIn('device_uuid', $deviceUuids)
+            ->with('lines')
+            ->get();
+
+        $result = [
+            'queued' => 0,
+            'no_line' => count($deviceUuids) - $devices->count(),
+            'not_registered' => 0,
+            'ambiguous' => 0,
+            'unsupported' => 0,
+        ];
+
+        $targets = $devices->map(function ($device) use (&$result) {
+            $line = $device->lines->first();
+
+            if (!$line || !$line->auth_id || !$line->server_address) {
+                $result['no_line']++;
+                return null;
+            }
+
+            return $line->auth_id . '@' . $line->server_address;
+        })->filter()->countBy();
+
+        if ($targets->isEmpty()) {
+            return $result;
+        }
+
+        $registrations = collect(app(FreeswitchEslService::class)->getAllSipRegistrations())
+            ->groupBy(fn ($registration) => (string) ($registration['user'] ?? ''));
+
+        $matched = collect();
+        foreach ($targets as $target => $deviceCount) {
+            $matches = $registrations->get($target, collect());
+            if ($matches->isEmpty()) {
+                $result['not_registered'] += $deviceCount;
+            } elseif ($deviceCount !== 1 || $matches->count() !== 1) {
+                $result['ambiguous'] += $deviceCount;
+            } else {
+                $matched->push($matches->first());
+            }
+        }
+
+        if ($matched->isNotEmpty()) {
+            $result['queued'] = app(DeviceActionService::class)->scheduleDeviceActions($matched, $action);
+            $result['unsupported'] = $matched->count() - $result['queued'];
+        }
+
+        return $result;
     }
 }

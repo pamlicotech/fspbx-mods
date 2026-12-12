@@ -13,7 +13,7 @@ case "${1:---dry-run}" in
 esac
 
 echo "=========================================="
-echo "FSPBX Wallpaper Manager"
+echo "FSPBX Wallpaper & Firmware Managers"
 echo "Pamlico Tech Solutions"
 echo "Version: $(cat "$PKG/VERSION")"
 echo "=========================================="
@@ -65,10 +65,14 @@ is_wallpaper_owned() {
     case "$1" in
         app/Http/Controllers/WallpaperManagerController.php|\
         app/Http/Controllers/DeviceWallpaperController.php|\
+        app/Http/Controllers/FirmwareManagerController.php|\
+        app/Services/Firmware/*|\
         app/Models/Wallpaper/*|\
         app/Services/Wallpaper/*|\
         config/phone-display-profiles.php|\
+        config/phone-firmware-sources.php|\
         resources/views/wallpaper-manager/*|\
+        routes/firmware-manager.php|\
         routes/wallpaper-manager.php)
             return 0
             ;;
@@ -153,9 +157,12 @@ echo "Database tables:"
 echo "  wallpaper_libraries"
 echo "  wallpaper_variants"
 echo "  wallpaper_display_profiles"
+echo "  phone_firmware_releases"
+echo "  phone_firmware_defaults"
+echo "  phone_firmware_overrides"
 
 echo
-echo "Wallpaper provisioning will be integrated non-destructively."
+echo "Wallpaper and firmware provisioning will be integrated."
 echo "FreeSWITCH will not be restarted."
 
 if [[ "$APPLY" != true ]]; then
@@ -327,6 +334,7 @@ php artisan view:clear
 echo "===== VERIFYING ROUTES ====="
 
 php artisan route:list --path=wallpaper-manager
+php artisan route:list --name=firmware-manager
 
 echo "===== INSTALLING DATABASE TABLES ====="
 
@@ -395,9 +403,10 @@ trap - ERR INT TERM
 
 echo
 echo "=========================================="
-echo "WALLPAPER MANAGER INSTALLATION COMPLETE"
+echo "WALLPAPER & FIRMWARE MANAGERS INSTALLATION COMPLETE"
 echo "=========================================="
 echo "Backup: $BACKUP"
 echo "Application path: /wallpaper-manager"
+echo "Firmware Manager: /firmware-manager"
 echo "Automatic wallpaper provisioning: Integrated"
 echo "FreeSWITCH was not restarted."

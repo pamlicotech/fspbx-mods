@@ -18,15 +18,21 @@ class InventoryService
         );
     }
 
+    public function modelsForVendor(string $vendor): array
+    {
+        return $this->profiles[strtolower(trim($vendor))] ?? [];
+    }
+
     public function identify(array $device): array
     {
         $vendor = strtolower(trim(
             (string) ($device['device_vendor'] ?? '')
         ));
 
-        $profiles = $this->profiles[$vendor] ?? [];
+        $profiles = $this->modelsForVendor($vendor);
 
         $candidates = [
+            'manual' => $device['model_override'] ?? '',
             'configured_model' =>
                 $device['device_model'] ?? '',
             'template' =>

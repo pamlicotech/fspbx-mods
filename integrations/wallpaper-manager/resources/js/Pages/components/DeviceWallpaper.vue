@@ -14,6 +14,7 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const status = ref('')
+const modelOverride = ref('')
 const mode = ref('inherit')
 const libraryUuid = ref('')
 let requestId = 0
@@ -21,6 +22,26 @@ let requestId = 0
 const endpoint = computed(() =>
     '/wallpaper-manager/devices/' +
     encodeURIComponent(props.deviceUuid)
+)
+
+const phone = computed(() => {
+    const resolution = data.value.display_models[modelOverride.value]
+    if (!modelOverride.value || resolution === undefined) {
+        return data.value.automatic_phone
+    }
+
+    return {
+        vendor: data.value.automatic_phone.vendor,
+        model: modelOverride.value,
+        resolution,
+        source: 'manual',
+        status: resolution ? 'identified' : 'no_display',
+    }
+})
+
+const matchesSavedResolution = computed(() =>
+    phone.value.resolution?.join('x') ===
+    data.value.phone.resolution?.join('x')
 )
 
 const selected = computed(() =>
@@ -36,6 +57,10 @@ const inheritedPreview = computed(() =>
 
 function applyData(result) {
     data.value = result
+    modelOverride.value = Object.hasOwn(
+        result.display_models,
+        result.assignment.model_override
+    ) ? result.assignment.model_override : ''
     mode.value = result.assignment.mode
     libraryUuid.value =
         result.assignment.library_uuid || ''
@@ -83,6 +108,7 @@ async function save() {
         const response = await axios.post(
             endpoint.value,
             {
+                model_override: modelOverride.value || null,
                 mode: mode.value,
                 library_uuid:
                     mode.value === 'library'
@@ -156,7 +182,7 @@ watch(
                         Manufacturer
                     </p>
                     <p class="font-medium uppercase">
-                        {{ data.phone.vendor }}
+                        {{ phone.vendor }}
                     </p>
                 </div>
 
@@ -165,7 +191,7 @@ watch(
                         Model
                     </p>
                     <p class="font-medium">
-                        {{ data.phone.model || 'Unknown' }}
+                        {{ phone.model || 'Unknown' }}
                     </p>
                 </div>
 
@@ -175,8 +201,8 @@ watch(
                     </p>
 
                     <p class="font-medium">
-                        {{ data.phone.resolution
-                            ? data.phone.resolution.join(' × ')
+                        {{ phone.resolution
+                            ? phone.resolution.join(' × ')
                             : 'Unknown / unsupported' }}
                     </p>
                 </div>
@@ -186,20 +212,35 @@ watch(
                         Model Detection
                     </p>
                     <p class="font-medium">
-                        {{ data.phone.source || 'Unknown' }}
+                        {{ phone.source === 'manual' ? 'Manual selection' : phone.source || 'Unknown' }}
                     </p>
                 </div>
 
             </div>
 
-            <div v-if="data.phone.status === 'unknown'"
-                 class="rounded bg-amber-50 p-3 text-sm text-amber-800">
-                The display resolution could not be identified.
-                Configure a supported telephone model before
-                assigning a wallpaper library.
+            <div v-if="Object.keys(data.display_models).length">
+                <label for="wallpaper-model" class="block text-sm font-semibold">
+                    Phone model for wallpaper
+                </label>
+                <select id="wallpaper-model"
+                        v-model="modelOverride"
+                        :disabled="saving"
+                        class="mt-1 block w-full rounded-md border-gray-300 text-sm">
+                    <option value="">Automatic detection</option>
+                    <option v-for="(resolution, model) in data.display_models"
+                            :key="model"
+                            :value="model">
+                        {{ model }}{{ resolution ? ' (' + resolution.join(' × ') + ')' : '' }}
+                    </option>
+                </select>
             </div>
 
-            <div v-if="data.phone.status === 'no_display'"
+            <div v-if="phone.status === 'unknown'"
+                 class="rounded bg-amber-50 p-3 text-sm text-amber-800">
+                Select a phone model to set its display resolution before assigning a wallpaper.
+            </div>
+
+            <div v-if="phone.status === 'no_display'"
                  class="rounded bg-gray-100 p-3 text-sm">
                 This device does not support wallpapers.
             </div>
@@ -221,7 +262,7 @@ watch(
                     <input type="radio"
                            v-model="mode"
                            value="library"
-                           :disabled="data.phone.status !== 'identified'">
+                           :disabled="phone.status !== 'identified'">
                     Select wallpaper library
                 </label>
 
@@ -269,7 +310,7 @@ watch(
 
                 </select>
 
-                <div v-if="selected?.preview"
+                <div v-if="matchesSavedResolution && selected?.preview"
                      class="space-y-2">
 
                     <img
@@ -316,7 +357,7 @@ watch(
                 </p>
 
                 <img
-                    v-if="inheritedPreview?.library?.ready"
+                    v-if="matchesSavedResolution && inheritedPreview?.library?.ready"
                     :src="inheritedPreview.library.preview"
                     alt="Inherited telephone wallpaper"
                     class="max-h-40 max-w-full rounded border object-contain">
@@ -337,10 +378,10 @@ watch(
                     No managed wallpaper preview is available.
                 </p>
 
-                <p v-if="data.phone.resolution"
+                <p v-if="phone.resolution"
                    class="text-xs text-gray-500">
                     Telephone resolution:
-                    {{ data.phone.resolution.join(' × ') }}
+                    {{ phone.resolution.join(' × ') }}
                 </p>
 
             </div>
@@ -367,8 +408,8 @@ watch(
                     :disabled="saving || (
                         mode === 'library' &&
                         (!selected ||
-                         (!selected.has_master && !selected.ready) ||
-                         data.phone.status !== 'identified')
+                         (matchesSavedResolution && !selected.has_master && !selected.ready) ||
+                         phone.status !== 'identified')
                     )"
                     @click="save">
 

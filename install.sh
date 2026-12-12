@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="0.2.1"
+VERSION="0.2.2"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
 
@@ -90,9 +90,9 @@ wallpaper_menu() {
     while true; do
         header
 
-        echo "Wallpaper Manager"
+        echo "Wallpaper & Firmware Managers"
         echo "------------------------------------------------"
-        echo "1) Install / Upgrade Wallpaper Manager"
+        echo "1) Install / Upgrade Wallpaper & Firmware Managers"
         echo "2) Dry Run / Validate Installation"
         echo "3) Check Compatibility"
         echo "0) Return to Main Menu"
@@ -134,7 +134,7 @@ menu() {
         echo "5) Check FSPBX Compatibility"
         echo "6) Uninstall / Rollback"
         echo "7) Mobile App Self-Service"
-        echo "8) Wallpaper Manager"
+        echo "8) Wallpaper & Firmware Managers"
         echo "0) Exit"
         echo
 

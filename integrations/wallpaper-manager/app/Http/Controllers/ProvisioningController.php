@@ -411,6 +411,18 @@ class ProvisioningController extends Controller
             }
             // FSPBX_WALLPAPER_MANAGER_PROVISION_V1_END
 
+            // FSPBX_FIRMWARE_MANAGER_PROVISION_V1
+            if (($vars['flavor'] ?? '') === 'mac.cfg') {
+                try {
+                    $vars['settings'] = app(
+                        \App\Services\Firmware\ProvisioningFirmwareResolver::class
+                    )->resolve($device, $tpl, (string) $request->userAgent(), $vars['settings'] ?? []);
+                } catch (\Throwable $e) {
+                    report($e);
+                }
+            }
+            // FSPBX_FIRMWARE_MANAGER_PROVISION_V1_END
+
             $body = Blade::render($tpl->content, $vars);
 
             provisioning_debug('ProvisioningController: provisioning template rendered', [
