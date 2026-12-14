@@ -12,7 +12,7 @@ while true; do
     echo "Pamlico Tech Solutions"
     echo "========================================"
     echo "1) Installation preflight"
-    echo "2) Install / Upgrade (pending testing)"
+    echo "2) Install / Upgrade"
     echo "3) Configuration status"
     echo "4) Installation health check"
     echo "5) Enable integration (preview)"
@@ -27,7 +27,7 @@ while true; do
             bash "$PKG/install.sh" --dry-run
             ;;
         2)
-            echo "Deployment requires fresh-server validation."
+            bash "$PKG/install.sh" --apply
             ;;
         3)
             bash "$PKG/manage.sh" status

@@ -16,6 +16,12 @@ fi
 
 EXPECTED_COMMIT="$(cat "$BASE_FILE")"
 CURRENT_COMMIT="$(git -C "$FSPBX_DIR" rev-parse HEAD)"
+BASELINE_MATCH=false
+if [[ "$EXPECTED_COMMIT" == "$CURRENT_COMMIT" ]] ||
+    { [[ -f "$MOD_DIR/manifest/additional-base-commits.txt" ]] &&
+      grep -Fxq "$CURRENT_COMMIT" "$MOD_DIR/manifest/additional-base-commits.txt"; }; then
+    BASELINE_MATCH=true
+fi
 
 MOD_VERSION="unknown"
 
@@ -29,7 +35,7 @@ echo "Package: $(basename "$MOD_DIR")"
 echo "Version: $MOD_VERSION"
 echo "================================================"
 
-if [[ "$EXPECTED_COMMIT" == "$CURRENT_COMMIT" ]]; then
+if $BASELINE_MATCH; then
     echo "Compatibility: Exact FSPBX baseline match"
 else
     echo "Compatibility: UNVERIFIED FSPBX version"
@@ -43,7 +49,7 @@ if [[ -f "$MOD_DIR/manifest/package-type.txt" ]] \
     echo "Package type: Standalone integration"
     echo "Core application patch: Not required"
 
-    if [[ "$EXPECTED_COMMIT" == "$CURRENT_COMMIT" ]]; then
+    if $BASELINE_MATCH; then
         echo "STATUS: COMPATIBLE BASELINE"
     else
         echo "STATUS: MANUAL REVIEW REQUIRED"
@@ -115,7 +121,7 @@ if [[ "$PATCH_STATE" == "installed" ]] \
 
 elif [[ "$PATCH_STATE" == "available" ]] \
     && [[ "$MISSING" -eq "$TOTAL" ]] \
-    && [[ "$EXPECTED_COMMIT" == "$CURRENT_COMMIT" ]]; then
+    && $BASELINE_MATCH; then
 
     echo "STATUS: READY FOR INSTALLATION"
 

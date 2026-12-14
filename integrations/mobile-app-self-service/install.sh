@@ -59,7 +59,8 @@ fi
 EXPECTED="$(cat "$PKG/manifest/fspbx-base-commit.txt")"
 CURRENT="$(git -C "$FSPBX_DIR" rev-parse HEAD)"
 
-if [[ "$EXPECTED" != "$CURRENT" ]]; then
+if [[ "$EXPECTED" != "$CURRENT" ]] &&
+    ! grep -Fxq "$CURRENT" "$PKG/manifest/additional-base-commits.txt"; then
     echo "Unverified FSPBX version."
     echo "Expected: $EXPECTED"
     echo "Current:  $CURRENT"

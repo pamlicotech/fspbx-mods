@@ -1,0 +1,1936 @@
+diff --git a/app/Http/Controllers/FourteenIpProfileController.php b/app/Http/Controllers/FourteenIpProfileController.php
+new file mode 100644
+index 0000000..c68d8dd
+--- /dev/null
++++ b/app/Http/Controllers/FourteenIpProfileController.php
+@@ -0,0 +1,149 @@
++<?php
++
++namespace App\Http\Controllers;
++
++use App\Models\MessageSetting;
++use App\Models\FourteenIpTrunkingProfile;
++use App\Services\Messaging\MessageSettingsAccess;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Str;
++use Throwable;
++
++class FourteenIpProfileController extends Controller
++{
++    public function manage(Request $request, MessageSetting $setting)
++    {
++        abort_unless(
++            $setting->domain_uuid
++            && MessageSettingsAccess::canManage($setting->domain_uuid),
++            403
++        );
++
++        $data = $request->validate([
++            'action' => 'required|in:list,create,update,assign',
++            'profile_uuid' => 'nullable|uuid',
++            'name' => 'nullable|string|max:150',
++            'api_token' => 'nullable|string|max:4096',
++            'enabled' => 'nullable|boolean',
++        ]);
++
++        try {
++            return DB::transaction(function () use ($setting, $data) {
++                $item = MessageSetting::whereKey($setting->getKey())
++                    ->lockForUpdate()
++                    ->firstOrFail();
++
++                abort_unless(
++                    $item->domain_uuid
++                    && MessageSettingsAccess::canManage($item->domain_uuid),
++                    403
++                );
++
++                abort_unless($item->carrier === '14ip', 422);
++
++                $domain = $item->domain_uuid;
++
++                $profiles = FourteenIpTrunkingProfile::where(
++                    'domain_uuid', $domain
++                );
++
++                $action = $data['action'];
++
++                if ($action === 'create') {
++                    $name = trim($data['name'] ?? '');
++                    $token = trim($data['api_token'] ?? '');
++
++                    abort_if($name === '' || $token === '', 422,
++                        'Profile name and API token are required.');
++
++                    abort_if(
++                        (clone $profiles)->where('name', $name)->exists(),
++                        422,
++                        'A profile with this name already exists.'
++                    );
++
++                    $profile = new FourteenIpTrunkingProfile();
++                    $profile->domain_uuid = $domain;
++                    $profile->name = $name;
++                    $profile->api_token = $token;
++                    $profile->enabled = $data['enabled'] ?? true;
++                    $profile->save();
++
++                    $item->fourteenip_profile_uuid = $profile->profile_uuid;
++                    $item->save();
++                }
++
++                if ($action === 'update') {
++                    $profile = (clone $profiles)
++                        ->where('profile_uuid', $data['profile_uuid'] ?? null)
++                        ->lockForUpdate()
++                        ->firstOrFail();
++
++                    $name = trim($data['name'] ?? '');
++
++                    abort_if($name === '', 422, 'Profile name is required.');
++
++                    abort_if(
++                        (clone $profiles)
++                            ->where('name', $name)
++                            ->where('profile_uuid', '!=', $profile->profile_uuid)
++                            ->exists(),
++                        422,
++                        'A profile with this name already exists.'
++                    );
++
++                    $profile->name = $name;
++
++                    if (!empty($data['api_token'])) {
++                        $profile->api_token = trim($data['api_token']);
++                    }
++
++                    if (isset($data['enabled'])) {
++                        $profile->enabled = $data['enabled'];
++                    }
++
++                    $profile->save();
++                }
++
++                if ($action === 'assign') {
++                    $uuid = $data['profile_uuid'] ?? null;
++
++                    if ($uuid !== null) {
++                        $profile = (clone $profiles)
++                            ->where('profile_uuid', $uuid)
++                            ->firstOrFail();
++                    }
++
++                    $item->fourteenip_profile_uuid = $uuid;
++                    $item->save();
++                }
++
++                return response()->json([
++                    'assigned_profile_uuid' => $item->fourteenip_profile_uuid,
++
++                    'profiles' => (clone $profiles)
++                        ->orderBy('name')
++                        ->get([
++                            'profile_uuid',
++                            'name',
++                            'enabled',
++                            'created_at',
++                            'updated_at',
++                        ]),
++                ])->header('Cache-Control', 'no-store, private');
++            });
++
++        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
++            throw $e;
++
++        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
++            abort(404);
++
++        } catch (Throwable $e) {
++            return response()->json([
++                'message' => 'Unable to manage 14IP trunking profiles.'
++            ], 500);
++        }
++    }
++}
+diff --git a/app/Http/Controllers/MessageSettingsController.php b/app/Http/Controllers/MessageSettingsController.php
+index 28d8fd7..6e8042c 100644
+--- a/app/Http/Controllers/MessageSettingsController.php
++++ b/app/Http/Controllers/MessageSettingsController.php
+@@ -93,2 +93,18 @@ class MessageSettingsController extends Controller
+ 
++                if (
++                    $item->carrier === '14ip'
++                    && MessageSettingsAccess::canManage($item->domain_uuid)
++                ) {
++                    $routes['fourteenip_webhook'] = route(
++                        'messages.settings.14ip.webhook',
++                        ['setting' => $itemUuid]
++                    );
++
++                    $routes['fourteenip_profiles'] = route(
++                        'messages.settings.14ip.profiles',
++                        ['setting' => $itemUuid]
++                    );
++                }
++
++
+ 
+@@ -441,2 +457,55 @@ class MessageSettingsController extends Controller
+     }
++
++    public function fourteenIpWebhook(
++        \Illuminate\Http\Request $request,
++        MessageSetting $setting
++    ) {
++        abort_unless(
++            MessageSettingsAccess::canManage($setting->domain_uuid),
++            403
++        );
++
++        $data = $request->validate([
++            'action' => 'required|in:show,generate,rotate',
++        ]);
++
++        return \Illuminate\Support\Facades\DB::transaction(
++            function () use ($setting, $data) {
++                $item = MessageSetting::whereKey($setting->getKey())
++                    ->lockForUpdate()
++                    ->firstOrFail();
++
++                abort_unless(
++                    MessageSettingsAccess::canManage($item->domain_uuid),
++                    403
++                );
++
++                abort_unless($item->carrier === '14ip', 422);
++
++                if (
++                    $data['action'] === 'rotate'
++                    || (
++                        $data['action'] === 'generate'
++                        && empty($item->webhook_token)
++                    )
++                ) {
++                    $item->webhook_token = bin2hex(random_bytes(32));
++                    $item->webhook_token_updated_at = now();
++                    $item->save();
++                }
++
++                $url = $item->webhook_token
++                    ? rtrim(config('fourteenip.webhook_base_url'), '/')
++                        . '/webhook/14ip/sms?token='
++                        . $item->webhook_token
++                    : null;
++
++                return response()->json([
++                    'webhook_url' => $url,
++                    'configured' => $url !== null,
++                    'updated_at' => $item->webhook_token_updated_at,
++                ])->header('Cache-Control', 'no-store, private');
++            }
++        );
++    }
+ }
+diff --git a/app/Http/Middleware/VerifyCsrfToken.php b/app/Http/Middleware/VerifyCsrfToken.php
+index 6c9de4e..22feb3c 100644
+--- a/app/Http/Middleware/VerifyCsrfToken.php
++++ b/app/Http/Middleware/VerifyCsrfToken.php
+@@ -28,2 +28,3 @@ class VerifyCsrfToken extends Middleware
+         'webhook/bulkvs/sms',
++        'webhook/14ip/sms',
+         'webhook/voipms/sms',
+diff --git a/app/Http/Webhooks/Jobs/ProcessFourteenIpWebhookJob.php b/app/Http/Webhooks/Jobs/ProcessFourteenIpWebhookJob.php
+new file mode 100644
+index 0000000..a48c2bd
+--- /dev/null
++++ b/app/Http/Webhooks/Jobs/ProcessFourteenIpWebhookJob.php
+@@ -0,0 +1,14 @@
++<?php
++
++namespace App\Http\Webhooks\Jobs;
++
++use App\Services\Messaging\Providers\FourteenIpWebhookParser;
++use App\Services\Messaging\Providers\MessagingWebhookParser;
++
++class ProcessFourteenIpWebhookJob extends ProcessMessagingWebhookJob
++{
++    protected function parser(): MessagingWebhookParser
++    {
++        return app(FourteenIpWebhookParser::class);
++    }
++}
+diff --git a/app/Http/Webhooks/SignatureValidators/FourteenIpSignatureValidator.php b/app/Http/Webhooks/SignatureValidators/FourteenIpSignatureValidator.php
+new file mode 100644
+index 0000000..a77370d
+--- /dev/null
++++ b/app/Http/Webhooks/SignatureValidators/FourteenIpSignatureValidator.php
+@@ -0,0 +1,49 @@
++<?php
++
++namespace App\Http\Webhooks\SignatureValidators;
++
++use App\Models\SmsDestinations;
++use Illuminate\Http\Request;
++use Spatie\WebhookClient\SignatureValidator\SignatureValidator;
++use Spatie\WebhookClient\WebhookConfig;
++
++class FourteenIpSignatureValidator implements SignatureValidator
++{
++    public function isValid(
++        Request $request,
++        WebhookConfig $config
++    ): bool {
++        $provided = $request->query('token');
++        $to = $request->json('to');
++
++        if (
++            !is_string($provided)
++            || !preg_match('/^[a-f0-9]{64}$/', $provided)
++            || !is_string($to)
++            || !preg_match('/^\+[1-9][0-9]{7,14}$/', $to)
++        ) {
++            return false;
++        }
++
++        $destinations = SmsDestinations::whereIn(
++            'destination',
++            [$to, ltrim($to, '+')]
++        )->where('enabled', 'true')->get();
++
++        if ($destinations->count() !== 1) {
++            return false;
++        }
++
++        $destination = $destinations->first();
++
++        if ($destination->carrier !== '14ip') {
++            return false;
++        }
++
++        $expected = (string) $destination->webhook_token;
++
++
++        return $expected !== ''
++            && hash_equals($expected, $provided);
++    }
++}
+diff --git a/app/Http/Webhooks/WebhookProfiles/FourteenIpWebhookProfile.php b/app/Http/Webhooks/WebhookProfiles/FourteenIpWebhookProfile.php
+new file mode 100644
+index 0000000..4b4e012
+--- /dev/null
++++ b/app/Http/Webhooks/WebhookProfiles/FourteenIpWebhookProfile.php
+@@ -0,0 +1,115 @@
++<?php
++
++namespace App\Http\Webhooks\WebhookProfiles;
++
++use App\Models\SmsDestinations;
++use App\Services\Messaging\FourteenIp\InboundMediaDecoder;
++use Illuminate\Http\Request;
++use Illuminate\Support\Str;
++use Spatie\WebhookClient\WebhookProfile\WebhookProfile;
++
++class FourteenIpWebhookProfile implements WebhookProfile
++{
++    public function shouldProcess(Request $request): bool
++    {
++        if (strlen($request->getContent()) > 31457280) {
++            return false;
++        }
++
++        $payload = $request->json()->all();
++
++        $type = $payload['type'] ?? null;
++        $from = $payload['from'] ?? null;
++        $to = $payload['to'] ?? null;
++
++        if (is_string($from)) {
++            $from = trim($from);
++
++            if (preg_match('/^[1-9][0-9]{7,14}$/', $from)) {
++                $from = '+' . $from;
++            }
++        }
++
++        if (
++            !in_array($type, ['SMS', 'MMS'], true)
++            || !is_string($from)
++            || !is_string($to)
++            || !is_string($payload['uuid'] ?? null)
++            || trim($payload['uuid']) === ''
++            || (
++                $type === 'SMS'
++                && !is_string($payload['content'] ?? null)
++            )
++            || (
++                $type === 'MMS'
++                && !is_string($payload['content'] ?? '')
++            )
++            || !preg_match('/^\+[1-9][0-9]{7,14}$/', $from)
++            || !preg_match('/^\+[1-9][0-9]{7,14}$/', $to)
++        ) {
++            return false;
++        }
++
++        $destinations = SmsDestinations::whereIn(
++            'destination',
++            [$to, ltrim($to, '+')]
++        )->where('enabled', 'true')->get();
++
++        if ($destinations->count() !== 1) {
++            return false;
++        }
++
++        $destination = $destinations->first();
++
++        if ($destination->carrier !== '14ip') {
++            return false;
++        }
++
++        // Preserve the existing SMS behavior.
++        if ($type === 'SMS') {
++            return true;
++        }
++
++        // Validate inbound MMS destination and customer assignment.
++        if (
++            !is_string($to) || !preg_match('/^\+[1-9][0-9]{7,14}$/', $to)
++            || empty($destination->domain_uuid)
++            || !Str::isUuid($payload['uuid'])
++            || !is_array($payload['media'] ?? null)
++        ) {
++            return false;
++        }
++
++        try {
++            $attachments = app(
++                InboundMediaDecoder::class
++            )->decode($payload['media']);
++
++            if (!$attachments) {
++                return false;
++            }
++        } catch (\Throwable $e) {
++            \Illuminate\Support\Facades\Log::warning(
++                '14IP_MMS_REJECTED',
++                [
++                    'reason' => $e instanceof \RuntimeException
++                        ? $e->getMessage()
++                        : 'Unexpected attachment validation error',
++                    'request_bytes' => strlen($request->getContent()),
++                ]
++            );
++
++            return false;
++        }
++
++        $request->attributes->set(
++            'fourteenip_authenticated_route',
++            [
++                'domain_uuid' => (string) $destination->domain_uuid,
++                'destination_uuid' => (string) $destination->getKey(),
++            ]
++        );
++
++        return true;
++    }
++}
+diff --git a/app/Models/FourteenIpTrunkingProfile.php b/app/Models/FourteenIpTrunkingProfile.php
+new file mode 100644
+index 0000000..48bf0c1
+--- /dev/null
++++ b/app/Models/FourteenIpTrunkingProfile.php
+@@ -0,0 +1,39 @@
++<?php
++
++namespace App\Models;
++
++use App\Models\Traits\TraitUuid;
++use Illuminate\Database\Eloquent\Model;
++
++class FourteenIpTrunkingProfile extends Model
++{
++    use TraitUuid;
++
++    protected $table = 'fourteenip_trunking_profiles';
++
++    protected $primaryKey = 'profile_uuid';
++
++    protected $fillable = [
++        'domain_uuid',
++        'name',
++        'enabled',
++    ];
++
++    protected $hidden = [
++        'api_token',
++    ];
++
++    protected $casts = [
++        'api_token' => 'encrypted',
++        'enabled' => 'boolean',
++    ];
++
++    public function destinations()
++    {
++        return $this->hasMany(
++            SmsDestinations::class,
++            'fourteenip_profile_uuid',
++            'profile_uuid'
++        );
++    }
++}
+diff --git a/app/Models/FourteenIpWebhookCall.php b/app/Models/FourteenIpWebhookCall.php
+new file mode 100644
+index 0000000..e954ec9
+--- /dev/null
++++ b/app/Models/FourteenIpWebhookCall.php
+@@ -0,0 +1,64 @@
++<?php
++
++namespace App\Models;
++
++use Illuminate\Http\Request;
++use Spatie\WebhookClient\WebhookConfig;
++use Spatie\WebhookClient\Models\WebhookCall;
++
++class FourteenIpWebhookCall extends WhCall
++{
++    public static function storeWebhook(
++        WebhookConfig $config,
++        Request $request
++    ): WebhookCall {
++        $payload = $request->json()->all();
++
++        unset($payload['token']);
++        unset($payload['_14ip_route']);
++
++        if (($payload['type'] ?? null) === 'MMS') {
++            $route = $request->attributes->get(
++                'fourteenip_authenticated_route'
++            );
++
++            if (!is_array($route)) {
++                throw new \RuntimeException(
++                    'Authenticated MMS route is missing.'
++                );
++            }
++
++            // Only retain supported message fields.
++            $payload = array_intersect_key(
++                $payload,
++                array_flip([
++                    'uuid', 'type', 'from',
++                    'to', 'content', 'media'
++                ])
++            );
++
++            // Remove presentation attachments before database storage.
++            $payload['media'] = array_values(array_filter(
++                $payload['media'] ?? [],
++                function ($item) {
++                    return is_array($item)
++                        && in_array(
++                            strtolower(ltrim($item['ext'] ?? '', '.')),
++                            ['jpg', 'jpeg', 'png'],
++                            true
++                        );
++                }
++            ));
++
++            $payload['_14ip_route'] = $route;
++        }
++
++        return static::create([
++            'name' => $config->name,
++            'url' => $request->url(),
++            'headers' => [],
++            'payload' => $payload,
++            'exception' => null,
++        ]);
++    }
++}
+diff --git a/app/Models/MessageSetting.php b/app/Models/MessageSetting.php
+index 67467a8..05590a2 100644
+--- a/app/Models/MessageSetting.php
++++ b/app/Models/MessageSetting.php
+@@ -19,2 +19,4 @@ class MessageSetting extends Model
+ 
++    protected $hidden = ['webhook_token'];
++
+     /**
+@@ -41,3 +43,8 @@ class MessageSetting extends Model
+ 
+-    protected $casts = ['opt_out_enabled' => 'boolean', 'auto_replies_enabled' => 'boolean'];
++    protected $casts = [
++        'opt_out_enabled' => 'boolean',
++        'auto_replies_enabled' => 'boolean',
++        'webhook_token' => 'encrypted',
++        'webhook_token_updated_at' => 'datetime',
++    ];
+ 
+diff --git a/app/Models/SmsDestinations.php b/app/Models/SmsDestinations.php
+index 640bc41..133704a 100644
+--- a/app/Models/SmsDestinations.php
++++ b/app/Models/SmsDestinations.php
+@@ -19,2 +19,8 @@ class SmsDestinations extends Model
+ 
++    protected $casts = [
++        'webhook_token' => 'encrypted',
++        'webhook_token_updated_at' => 'datetime',
++    ];
++
++
+     /**
+@@ -39,2 +45,3 @@ class SmsDestinations extends Model
+     protected $hidden = [
++        'webhook_token',
+ 
+diff --git a/app/Services/Messaging/FourteenIp/InboundMediaDecoder.php b/app/Services/Messaging/FourteenIp/InboundMediaDecoder.php
+new file mode 100644
+index 0000000..15f04c2
+--- /dev/null
++++ b/app/Services/Messaging/FourteenIp/InboundMediaDecoder.php
+@@ -0,0 +1,97 @@
++<?php
++
++namespace App\Services\Messaging\FourteenIp;
++
++use App\Services\Messaging\Data\DownloadedMediaData;
++use RuntimeException;
++
++class InboundMediaDecoder
++{
++    public function decode(array $media): array
++    {
++        if (count($media) > 10) {
++            throw new RuntimeException('Too many inbound MMS parts.');
++        }
++
++        $attachments = [];
++        $totalBytes = 0;
++
++        foreach ($media as $item) {
++            if (!is_array($item)) {
++                throw new RuntimeException('Invalid MMS attachment.');
++            }
++
++            $ext = $item['ext'] ?? null;
++            $data = $item['data'] ?? null;
++
++            if (!is_string($ext) || !is_string($data)) {
++                throw new RuntimeException('Invalid MMS attachment fields.');
++            }
++
++            $ext = strtolower(ltrim($ext, '.'));
++
++            // Presentation files are never stored or rendered.
++            if (in_array($ext, ['html', 'htm', 'smil'], true)) {
++                continue;
++            }
++
++            if (!in_array($ext, ['jpg', 'jpeg', 'png'], true)) {
++                throw new RuntimeException('Unsupported inbound MMS format.');
++            }
++
++            // Limit each decoded image to 10 MiB.
++            if (strlen($data) > 13981016) {
++                throw new RuntimeException('Encoded MMS attachment is too large.');
++            }
++
++            $binary = base64_decode($data, true);
++
++            if ($binary === false || $binary === '') {
++                throw new RuntimeException('Invalid MMS Base64 data.');
++            }
++
++            $size = strlen($binary);
++            $totalBytes += $size;
++
++            if (
++                $size > 10485760
++                || $totalBytes > 20971520
++                || count($attachments) >= 5
++            ) {
++                throw new RuntimeException('MMS attachment limit exceeded.');
++            }
++
++            $mime = (new \finfo(FILEINFO_MIME_TYPE))->buffer($binary);
++            $dimensions = @getimagesizefromstring($binary);
++
++            $expectedMime = $ext === 'png'
++                ? 'image/png'
++                : 'image/jpeg';
++
++            if (
++                $mime !== $expectedMime
++                || !$dimensions
++                || $dimensions['mime'] !== $mime
++                || $dimensions[0] <= 0
++                || $dimensions[1] <= 0
++                || $dimensions[0] * $dimensions[1] > 40000000
++            ) {
++                throw new RuntimeException('Invalid inbound MMS image.');
++            }
++
++            // Generate a safe filename instead of trusting carrier input.
++            $filename = 'attachment-' . (count($attachments) + 1)
++                . ($mime === 'image/png' ? '.png' : '.jpg');
++
++            $attachments[] = new DownloadedMediaData(
++                binary: $binary,
++                originalName: $filename,
++                mimeType: $mime,
++                size: $size,
++                sourceUrl: null,
++            );
++        }
++
++        return $attachments;
++    }
++}
+diff --git a/app/Services/Messaging/FourteenIp/OutboundMediaEncoder.php b/app/Services/Messaging/FourteenIp/OutboundMediaEncoder.php
+new file mode 100644
+index 0000000..ad6319a
+--- /dev/null
++++ b/app/Services/Messaging/FourteenIp/OutboundMediaEncoder.php
+@@ -0,0 +1,135 @@
++<?php
++
++namespace App\Services\Messaging\FourteenIp;
++
++use App\Models\Messages;
++use App\Services\MessageMediaObjectStorageService;
++use GuzzleHttp\Psr7\StreamWrapper;
++use RuntimeException;
++
++class OutboundMediaEncoder
++{
++    public function __construct(
++        protected MessageMediaObjectStorageService $storage
++    ) {}
++
++    public function encode(Messages $message): array
++    {
++        $items = $message->media ?? [];
++
++        if (!is_array($items)) {
++            throw new RuntimeException(
++                'Invalid MMS attachment metadata.'
++            );
++        }
++
++        if ($items === []) {
++            return [];
++        }
++
++        $maxFiles = 5;
++        $maxFileBytes = 1024 * 1024;
++        $maxTotalBytes = 3 * 1024 * 1024;
++
++        if (count($items) > $maxFiles) {
++            throw new RuntimeException(
++                '14IP MMS supports a maximum of five attachments in this configuration.'
++            );
++        }
++
++        if (empty($message->domain_uuid)) {
++            throw new RuntimeException(
++                'MMS message has no assigned domain.'
++            );
++        }
++
++        $media = [];
++        $totalBytes = 0;
++
++        foreach ($items as $item) {
++            if (
++                !is_array($item)
++                || empty($item['bucket'])
++                || empty($item['object_key'])
++            ) {
++                throw new RuntimeException(
++                    'Attachment is not available in FSPBX object storage.'
++                );
++            }
++
++            $object = $this->storage->getObjectForDomain(
++                $message->domain_uuid,
++                $item['bucket'],
++                $item['object_key']
++            );
++
++            $body = $object['body'];
++
++            $stream = is_resource($body)
++                ? $body
++                : StreamWrapper::getResource($body);
++
++            try {
++                $binary = stream_get_contents(
++                    $stream,
++                    $maxFileBytes + 1
++                );
++            } finally {
++                fclose($stream);
++            }
++
++            if ($binary === false || $binary === '') {
++                throw new RuntimeException(
++                    'MMS attachment could not be read.'
++                );
++            }
++
++            $size = strlen($binary);
++
++            if ($size > $maxFileBytes) {
++                throw new RuntimeException(
++                    'An MMS attachment exceeds the configured 1 MiB limit.'
++                );
++            }
++
++            $totalBytes += $size;
++
++            if ($totalBytes > $maxTotalBytes) {
++                throw new RuntimeException(
++                    'Combined MMS attachments exceed the configured 3 MiB limit.'
++                );
++            }
++
++            $mime = (new \finfo(FILEINFO_MIME_TYPE))
++                ->buffer($binary);
++
++            $dimensions = @getimagesizefromstring($binary);
++
++            $extension = match ($mime) {
++                'image/jpeg' => 'jpg',
++                'image/png' => 'png',
++                default => null,
++            };
++
++            if (
++                !$extension
++                || !$dimensions
++                || $dimensions['mime'] !== $mime
++                || $dimensions[0] <= 0
++                || $dimensions[1] <= 0
++                || $dimensions[0] * $dimensions[1] > 40000000
++            ) {
++                throw new RuntimeException(
++                    'MMS attachment must be a valid JPEG or PNG image within supported dimensions.'
++                );
++            }
++
++            $media[] = [
++                'fileext' => $extension,
++                'base64content' => base64_encode($binary),
++            ];
++        }
++
++        return $media;
++    }
++}
+diff --git a/app/Services/Messaging/InboundMessagePipeline.php b/app/Services/Messaging/InboundMessagePipeline.php
+index 9270981..8262f0f 100644
+--- a/app/Services/Messaging/InboundMessagePipeline.php
++++ b/app/Services/Messaging/InboundMessagePipeline.php
+@@ -41,2 +41,12 @@ class InboundMessagePipeline
+ 
++                if (
++                    $event->isMms
++                    && $parser instanceof \App\Services\Messaging\Providers\FourteenIpWebhookParser
++                ) {
++                    $parser->assertMmsRoute(
++                        $route->domainUuid,
++                        $route->destination
++                    );
++                }
++
+                 return $this->mediaIngestor->store(
+diff --git a/app/Services/Messaging/MessageSettingsService.php b/app/Services/Messaging/MessageSettingsService.php
+index 3ea7124..e1ca7ae 100644
+--- a/app/Services/Messaging/MessageSettingsService.php
++++ b/app/Services/Messaging/MessageSettingsService.php
+@@ -25,2 +25,3 @@ class MessageSettingsService
+             'bulkvs' => 'BulkVS',
++            '14ip' => '14IP',
+             'clicksend' => 'ClickSend',
+@@ -133,2 +134,26 @@ class MessageSettingsService
+         }
++        // Require a new outbound assignment when a DID changes.
++        if (
++            $setting->isDirty('destination')
++            || $setting->isDirty('carrier')
++            || $setting->isDirty('domain_uuid')
++        ) {
++            $setting->fourteenip_profile_uuid = null;
++        }
++
++        // Manage individual 14IP webhook credentials.
++        if ($setting->carrier === '14ip') {
++            if (
++                empty($setting->webhook_token)
++                || $setting->isDirty('destination')
++                || $setting->isDirty('carrier')
++            ) {
++                $setting->webhook_token = bin2hex(random_bytes(32));
++                $setting->webhook_token_updated_at = now();
++            }
++        } elseif ($setting->isDirty('carrier')) {
++            $setting->webhook_token = null;
++            $setting->webhook_token_updated_at = null;
++        }
++
+         $setting->save();
+diff --git a/app/Services/Messaging/Outbound/Providers/FourteenIpOutboundProvider.php b/app/Services/Messaging/Outbound/Providers/FourteenIpOutboundProvider.php
+new file mode 100644
+index 0000000..14a2ff6
+--- /dev/null
++++ b/app/Services/Messaging/Outbound/Providers/FourteenIpOutboundProvider.php
+@@ -0,0 +1,219 @@
++<?php
++
++namespace App\Services\Messaging\Outbound\Providers;
++
++use App\Models\Messages;
++use App\Models\SmsDestinations;
++use App\Models\FourteenIpTrunkingProfile;
++use App\Services\Messaging\Outbound\Contracts\OutboundProviderInterface;
++use App\Services\Messaging\Outbound\Data\OutboundSendResultData;
++use Illuminate\Support\Facades\Http;
++use Throwable;
++
++class FourteenIpOutboundProvider implements OutboundProviderInterface
++{
++    public function send(Messages $message): OutboundSendResultData
++    {
++        try {
++            $from = $this->normalizeNumber($message->source);
++            $to = $this->normalizeNumber($message->destination);
++            $text = (string) ($message->message ?? '');
++
++            if (!$from || !$to) {
++                return $this->failure('Invalid telephone number.');
++            }
++
++            if (empty($message->domain_uuid)) {
++                return $this->failure('Message has no assigned domain.');
++            }
++
++            if (!empty($message->message_group_uuid)) {
++                return $this->failure(
++                    '14IP group messaging is not yet supported.'
++                );
++            }
++
++            if (!in_array(
++                strtolower((string) $message->type),
++                ['sms', 'mms'],
++                true
++            )) {
++                return $this->failure('Unsupported message type.');
++            }
++
++            if (trim($text) === '' && empty($message->media)) {
++                return $this->failure('Message has no text or media.');
++            }
++
++            $destinations = SmsDestinations::whereIn(
++                'destination',
++                [$from, ltrim($from, '+')]
++            )->where('enabled', 'true')->get();
++
++            if ($destinations->count() !== 1) {
++                return $this->failure(
++                    'Sending DID is missing or ambiguous.'
++                );
++            }
++
++            $destination = $destinations->first();
++
++            if (
++                $destination->carrier !== '14ip'
++                || (string) $destination->domain_uuid
++                    !== (string) $message->domain_uuid
++            ) {
++                return $this->failure(
++                    'Sending DID is not authorized for this domain.'
++                );
++            }
++
++            if (empty($destination->fourteenip_profile_uuid)) {
++                return $this->failure(
++                    'No 14IP trunking profile assigned.'
++                );
++            }
++
++            $profile = FourteenIpTrunkingProfile::where(
++                'profile_uuid',
++                $destination->fourteenip_profile_uuid
++            )->where(
++                'domain_uuid',
++                $message->domain_uuid
++            )->where('enabled', true)->first();
++
++            if (!$profile || empty($profile->api_token)) {
++                return $this->failure(
++                    '14IP credentials unavailable or disabled.'
++                );
++            }
++
++            try {
++                $media = app(
++                    \App\Services\Messaging\FourteenIp\OutboundMediaEncoder::class
++                )->encode($message);
++            } catch (Throwable $e) {
++                return $this->failure(
++                    'Unable to prepare MMS attachments. Verify file format, size and storage availability.'
++                );
++            }
++
++            $payload = [
++                'type' => empty($media) ? 'sms' : 'mms',
++                'from' => $from,
++                'to' => $to,
++                'content' => $text,
++            ];
++
++            if (!empty($media)) {
++                $payload['media'] = $media;
++            }
++
++            $response = Http::withHeaders([
++                'X-Token' => $profile->api_token,
++                'User-Agent' => config('fourteenip.user_agent'),
++            ])
++                ->acceptJson()
++                ->asJson()
++                ->connectTimeout(
++                    config('fourteenip.connect_timeout', 10)
++                )
++                ->timeout(
++                    config('fourteenip.timeout', 30)
++                )
++                ->withOptions(['allow_redirects' => false])
++                ->post(
++                    rtrim(config('fourteenip.base_url'), '/')
++                    . config('fourteenip.send_endpoint'),
++                    $payload
++                );
++
++            $result = $response->json();
++
++            if (!$response->successful()) {
++                return $this->failure(
++                    '14IP returned HTTP ' . $response->status()
++                );
++            }
++
++            if (!is_array($result)) {
++                return $this->failure('Invalid carrier response.');
++            }
++
++            $status = strtolower(
++                (string) ($result['status'] ?? '')
++            );
++
++            $reference = $result['msgid'] ?? null;
++
++            if (
++                !is_string($reference)
++                || !\Illuminate\Support\Str::isUuid($reference)
++            ) {
++                return $this->failure(
++                    'Carrier returned no valid message reference.'
++                );
++            }
++
++            $metadata = [
++                'http_status' => $response->status(),
++                'status' => $status,
++                'msgid' => $reference,
++            ];
++
++            if ($status === 'delivered') {
++                return new OutboundSendResultData(
++                    success: true,
++                    status: 'success',
++                    providerReferenceId: $reference,
++                    providerResponse: $metadata,
++                );
++            }
++
++            if (in_array($status, ['new', 'pending'], true)) {
++                return new OutboundSendResultData(
++                    success: true,
++                    status: 'queued',
++                    providerReferenceId: $reference,
++                    providerResponse: $metadata,
++                );
++            }
++
++            return new OutboundSendResultData(
++                success: false,
++                status: 'failed',
++                providerReferenceId: $reference,
++                error: 'Carrier returned an unsuccessful or unknown message status.',
++            );
++
++        } catch (Throwable $e) {
++            return $this->failure(
++                '14IP request could not be completed. Verify delivery before retrying.'
++            );
++        }
++    }
++
++    protected function normalizeNumber(?string $number): ?string
++    {
++        $number = trim((string) $number);
++
++        if (preg_match('/^[0-9]{10}$/', $number)) {
++            $number = '+1' . $number;
++        } elseif (preg_match('/^[1-9][0-9]{7,14}$/', $number)) {
++            $number = '+' . $number;
++        }
++
++        return preg_match('/^\+[1-9][0-9]{7,14}$/', $number)
++            ? $number
++            : null;
++    }
++
++    protected function failure(string $error): OutboundSendResultData
++    {
++        return new OutboundSendResultData(
++            success: false,
++            status: 'failed',
++            error: $error,
++        );
++    }
++}
+diff --git a/app/Services/Messaging/Providers/FourteenIpWebhookParser.php b/app/Services/Messaging/Providers/FourteenIpWebhookParser.php
+new file mode 100644
+index 0000000..2ce3153
+--- /dev/null
++++ b/app/Services/Messaging/Providers/FourteenIpWebhookParser.php
+@@ -0,0 +1,178 @@
++<?php
++
++namespace App\Services\Messaging\Providers;
++
++use App\Services\Messaging\Data\DownloadedMediaData;
++use App\Services\Messaging\Data\InboundMessageEventData;
++use Spatie\WebhookClient\Models\WebhookCall;
++use RuntimeException;
++
++class FourteenIpWebhookParser implements MessagingWebhookParser
++{
++    protected array $inlineMedia = [];
++    protected ?array $mmsRoute = null;
++
++    public function parse(WebhookCall $webhookCall): iterable
++    {
++        $payload = $webhookCall->payload ?? [];
++
++        $this->inlineMedia = [];
++        $this->mmsRoute = null;
++
++        if (($payload['type'] ?? null) === 'MMS') {
++            yield from $this->parseMms($payload);
++            return;
++        }
++
++
++        if (($payload['type'] ?? '') !== 'SMS') {
++            return;
++        }
++
++        $from = $payload['from'] ?? null;
++
++        // Normalize 14IP sender numbers to E.164.
++        if (is_string($from)) {
++            $from = trim($from);
++
++            if (preg_match('/^[1-9][0-9]{7,14}$/', $from)) {
++                $from = '+' . $from;
++            }
++        }
++
++        $to = $payload['to'] ?? null;
++        $uuid = $payload['uuid'] ?? null;
++        $text = $payload['content'] ?? '';
++
++        if (
++            !is_string($from) ||
++            !is_string($to) ||
++            !is_string($uuid) ||
++            !is_string($text) ||
++            trim($uuid) === '' ||
++            !preg_match('/^\+[1-9][0-9]{7,14}$/', $from) ||
++            !preg_match('/^\+[1-9][0-9]{7,14}$/', $to)
++        ) {
++            return;
++        }
++
++        yield InboundMessageEventData::from([
++            'provider' => '14ip',
++            'providerReferenceId' => $uuid,
++            'from' => $from,
++            'to' => [$to],
++            'text' => $text,
++            'mediaUrls' => [],
++            'providerEvent' => 'incoming_sms',
++            'isMms' => false,
++        ]);
++    }
++
++    protected function parseMms(array $payload): iterable
++    {
++        $route = $payload['_14ip_route'] ?? null;
++        $to = $payload['to'] ?? null;
++        $from = $payload['from'] ?? null;
++        $uuid = $payload['uuid'] ?? null;
++        $text = $payload['content'] ?? '';
++
++        if (is_string($from)) {
++            $from = trim($from);
++
++            if (preg_match('/^[1-9][0-9]{7,14}$/', $from)) {
++                $from = '+' . $from;
++            }
++        }
++
++        if (
++            !is_string($to) || !preg_match('/^\+[1-9][0-9]{7,14}$/', $to)
++            || !is_array($route)
++            || !is_string($uuid)
++            || !\Illuminate\Support\Str::isUuid($uuid)
++            || !is_string($from)
++            || !preg_match('/^\+[1-9][0-9]{7,14}$/', $from)
++            || !is_string($text)
++            || !is_array($payload['media'] ?? null)
++        ) {
++            throw new RuntimeException('Invalid inbound MMS event.');
++        }
++
++        $destinations = \App\Models\SmsDestinations::whereIn(
++            'destination',
++            [$to, ltrim($to, '+')]
++        )->where('enabled', 'true')->get();
++
++        if ($destinations->count() !== 1) {
++            throw new RuntimeException('MMS destination is ambiguous.');
++        }
++
++        $destination = $destinations->first();
++
++        if (
++            $destination->carrier !== '14ip'
++            || empty($destination->domain_uuid)
++            || (string) $destination->domain_uuid
++                !== ($route['domain_uuid'] ?? null)
++            || (string) $destination->getKey()
++                !== ($route['destination_uuid'] ?? null)
++        ) {
++            throw new RuntimeException('MMS destination authorization changed.');
++        }
++
++        $this->mmsRoute = [
++            'domain_uuid' => (string) $destination->domain_uuid,
++            'destination' => $to,
++        ];
++
++        $attachments = app(
++            \App\Services\Messaging\FourteenIp\InboundMediaDecoder::class
++        )->decode($payload['media']);
++
++        if (!$attachments) {
++            throw new RuntimeException('MMS contains no supported images.');
++        }
++
++        foreach ($attachments as $index => $attachment) {
++            $key = '14ip-inline://' . $uuid . '/'
++                . $index . '/' . $attachment->originalName;
++
++            $this->inlineMedia[$key] = $attachment;
++        }
++
++        yield InboundMessageEventData::from([
++            'provider' => '14ip',
++            'providerReferenceId' => $uuid,
++            'from' => $from,
++            'to' => [$to],
++            'text' => $text,
++            'mediaUrls' => array_keys($this->inlineMedia),
++            'providerEvent' => 'incoming_mms',
++            'isMms' => true,
++        ]);
++    }
++
++    public function assertMmsRoute(
++        string $domainUuid,
++        string $destination
++    ): void {
++        if (
++            !$this->mmsRoute
++            || $domainUuid !== $this->mmsRoute['domain_uuid']
++            || ltrim($destination, '+')
++                !== ltrim($this->mmsRoute['destination'], '+')
++        ) {
++            throw new RuntimeException(
++                'Resolved MMS route does not match authenticated domain.'
++            );
++        }
++    }
++
++    public function downloadMedia(string $url): DownloadedMediaData
++    {
++        if (!isset($this->inlineMedia[$url])) {
++            throw new RuntimeException('Unknown inline MMS attachment.');
++        }
++
++        return $this->inlineMedia[$url];
++    }
++}
+diff --git a/config/fourteenip.php b/config/fourteenip.php
+new file mode 100644
+index 0000000..8b0789b
+--- /dev/null
++++ b/config/fourteenip.php
+@@ -0,0 +1,27 @@
++<?php
++
++return [
++
++    'webhook_base_url' => env(
++        'FOURTEENIP_WEBHOOK_BASE_URL',
++        env('APP_URL', 'http://localhost')
++    ),
++
++    'base_url' => 'https://unity.clearlyip.com/trunking/v1',
++
++    'send_endpoint' => '/sms/message',
++
++    'status_endpoint' => '/sms/message/%s/status',
++
++    'message_endpoint' => '/sms/message/%s',
++
++    'media_endpoint' => '/sms/message/%s/media/%s',
++
++    'token_endpoint' => '/sms/token',
++
++    'connect_timeout' => 10,
++
++    'timeout' => 30,
++
++    'user_agent' => 'FSPBX-14IP/1.0',
++];
+diff --git a/config/messaging.php b/config/messaging.php
+index 4d01bd2..7298439 100644
+--- a/config/messaging.php
++++ b/config/messaging.php
+@@ -11,2 +11,3 @@ return [
+     'outbound_providers' => [
++        '14ip' => \App\Services\Messaging\Outbound\Providers\FourteenIpOutboundProvider::class,
+         'sinch' => \App\Services\Messaging\Outbound\Providers\SinchOutboundProvider::class,
+diff --git a/config/webhook-client.php b/config/webhook-client.php
+index 3e6dff5..4721a94 100644
+--- a/config/webhook-client.php
++++ b/config/webhook-client.php
+@@ -4,2 +4,15 @@ return [
+     'configs' => [
++
++        [
++            'name' => 'fourteenip_messaging',
++            'signing_secret' => '',
++            'signature_header_name' => 'Signature',
++            'signature_validator' => \App\Http\Webhooks\SignatureValidators\FourteenIpSignatureValidator::class,
++            'webhook_profile' => \App\Http\Webhooks\WebhookProfiles\FourteenIpWebhookProfile::class,
++            'webhook_response' => \Spatie\WebhookClient\WebhookResponse\DefaultRespondsTo::class,
++            'webhook_model' => \App\Models\FourteenIpWebhookCall::class,
++            'store_headers' => [],
++            'process_webhook_job' => \App\Http\Webhooks\Jobs\ProcessFourteenIpWebhookJob::class,
++        ],
++
+         [
+diff --git a/database/migrations/2026_12_06_200001_add_14ip_webhook_tokens.php b/database/migrations/2026_12_06_200001_add_14ip_webhook_tokens.php
+new file mode 100644
+index 0000000..b046c7f
+--- /dev/null
++++ b/database/migrations/2026_12_06_200001_add_14ip_webhook_tokens.php
+@@ -0,0 +1,26 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::table('v_sms_destinations', function (Blueprint $table) {
++            $table->text('webhook_token')->nullable();
++            $table->timestamp('webhook_token_updated_at')->nullable();
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::table('v_sms_destinations', function (Blueprint $table) {
++            $table->dropColumn([
++                'webhook_token',
++                'webhook_token_updated_at'
++            ]);
++        });
++    }
++};
+diff --git a/database/migrations/2026_12_06_210001_create_fourteenip_trunking_profiles.php b/database/migrations/2026_12_06_210001_create_fourteenip_trunking_profiles.php
+new file mode 100644
+index 0000000..ab821ca
+--- /dev/null
++++ b/database/migrations/2026_12_06_210001_create_fourteenip_trunking_profiles.php
+@@ -0,0 +1,63 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::create('fourteenip_trunking_profiles', function (Blueprint $table) {
++            $table->uuid('profile_uuid')->primary();
++            $table->uuid('domain_uuid')->index();
++            $table->string('name', 150);
++            $table->text('api_token');
++            $table->boolean('enabled')->default(true);
++            $table->timestamps();
++
++            $table->unique(['domain_uuid', 'name'], 'fourteenip_domain_name_unique');
++
++            $table->unique(
++                ['profile_uuid', 'domain_uuid'],
++                'fourteenip_profile_domain_unique'
++            );
++        });
++
++        Schema::table('v_sms_destinations', function (Blueprint $table) {
++            $table->uuid('fourteenip_profile_uuid')->nullable()->index();
++
++            $table->foreign(
++                ['fourteenip_profile_uuid', 'domain_uuid'],
++                'sms_fourteenip_profile_domain_fk'
++            )->references(
++                ['profile_uuid', 'domain_uuid']
++            )->on('fourteenip_trunking_profiles')
++             ->restrictOnDelete();
++        });
++
++        \Illuminate\Support\Facades\DB::statement(
++            'ALTER TABLE v_sms_destinations
++             ADD CONSTRAINT sms_fourteenip_domain_required
++             CHECK (
++                fourteenip_profile_uuid IS NULL
++                OR domain_uuid IS NOT NULL
++             )'
++        );
++    }
++
++    public function down(): void
++    {
++        \Illuminate\Support\Facades\DB::statement(
++            'ALTER TABLE v_sms_destinations
++             DROP CONSTRAINT sms_fourteenip_domain_required'
++        );
++
++        Schema::table('v_sms_destinations', function (Blueprint $table) {
++            $table->dropForeign('sms_fourteenip_profile_domain_fk');
++            $table->dropColumn('fourteenip_profile_uuid');
++        });
++
++        Schema::dropIfExists('fourteenip_trunking_profiles');
++    }
++};
+diff --git a/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue b/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue
+index 05aef11..d1b3c75 100644
+--- a/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue
++++ b/resources/js/Pages/components/forms/UpdateMessageSettingsForm.vue
+@@ -121,2 +121,226 @@
+ 
++
++                            <div v-if="!loading && options?.routes?.fourteenip_profiles"
++                                class="mt-5 rounded-lg border border-gray-200 bg-gray-50 p-4">
++
++                                <h3 class="text-base font-semibold text-gray-900">
++                                    14IP Outbound Messaging
++                                </h3>
++
++                                <p class="mt-2 text-sm text-gray-600">
++                                    Assign an existing trunking profile or create
++                                    a new profile for this telephone number.
++                                    Changes here are saved separately.
++                                </p>
++
++                                <button type="button"
++                                    :disabled="profileBusy"
++                                    class="mt-3 rounded-md border bg-white px-3 py-2 text-sm"
++                                    @click="manageProfile('list')">
++                                    Load Trunking Profiles
++                                </button>
++
++                                <div v-if="profilesLoaded" class="mt-3">
++                                    <label class="block text-sm font-medium">
++                                        Trunking Profile
++                                    </label>
++
++                                    <select v-model="selectedProfile"
++                                        :disabled="profileBusy"
++                                        class="mt-1 block w-full rounded-md border-gray-300 text-sm">
++
++                                        <option value="">
++                                            No outbound profile
++                                        </option>
++
++                                        <option v-for="profile in profiles"
++                                            :key="profile.profile_uuid"
++                                            :value="profile.profile_uuid">
++
++                                            {{ profile.name }}
++                                            {{ profile.enabled ? '' : ' (Disabled)' }}
++
++                                        </option>
++                                    </select>
++
++                                    <p class="mt-2 text-sm text-gray-600">
++                                        {{ assignedProfileName
++                                            ? 'Assigned: ' + assignedProfileName
++                                            : 'No outbound profile assigned.' }}
++                                    </p>
++
++                                    <div class="mt-3 flex flex-wrap gap-2">
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                            @click="assignProfile">
++                                            Save Assignment
++                                        </button>
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md border bg-white px-3 py-2 text-sm"
++                                            @click="newProfile">
++                                            New Profile
++                                        </button>
++
++                                        <button v-if="selectedProfile"
++                                            type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md border bg-white px-3 py-2 text-sm"
++                                            @click="editProfile">
++                                            Edit Profile
++                                        </button>
++
++                                    </div>
++                                </div>
++
++                                <div v-if="profileEditor"
++                                    class="mt-4 rounded-md border bg-white p-4">
++
++                                    <h4 class="font-semibold">
++                                        {{ profileEditor === 'create'
++                                            ? 'Create Trunking Profile'
++                                            : 'Edit Trunking Profile' }}
++                                    </h4>
++
++                                    <label class="mt-3 block text-sm">
++                                        Profile Name
++                                    </label>
++
++                                    <input v-model="profileName"
++                                        :disabled="profileBusy"
++                                        class="mt-1 block w-full rounded-md border-gray-300 text-sm" />
++
++                                    <label class="mt-3 block text-sm">
++                                        SIP Trunk Token
++                                    </label>
++
++                                    <input v-model="profileToken"
++                                        type="password"
++                                        autocomplete="new-password"
++                                        :disabled="profileBusy"
++                                        class="mt-1 block w-full rounded-md border-gray-300 text-sm" />
++
++                                    <p class="mt-1 text-xs text-gray-500">
++                                        {{ profileEditor === 'update'
++                                            ? 'Leave blank to retain the existing token.'
++                                            : 'Enter the SIP Trunk Token from the 14IP portal.' }}
++                                    </p>
++
++                                    <label class="mt-3 flex items-center gap-2 text-sm">
++                                        <input type="checkbox"
++                                            v-model="profileEnabled"
++                                            :disabled="profileBusy" />
++                                        Profile enabled
++                                    </label>
++
++                                    <p class="mt-2 text-xs text-gray-500">
++                                        Changes to an existing profile affect
++                                        all telephone numbers assigned to it.
++                                    </p>
++
++                                    <div class="mt-3 flex gap-2">
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                            @click="saveProfile">
++                                            Save Profile
++                                        </button>
++
++                                        <button type="button"
++                                            :disabled="profileBusy"
++                                            class="rounded-md border px-3 py-2 text-sm"
++                                            @click="closeProfileEditor">
++                                            Cancel
++                                        </button>
++
++                                    </div>
++                                </div>
++
++                                <p v-if="profileNotice"
++                                    class="mt-3 text-sm text-gray-700">
++                                    {{ profileNotice }}
++                                </p>
++
++                            </div>
++
++                            <div v-if="!loading && options?.routes?.fourteenip_webhook"
++                                class="mt-5 rounded-lg border border-gray-200 bg-gray-50 p-4">
++
++                                <h3 class="text-base font-semibold text-gray-900">
++                                    14IP Webhook Configuration
++                                </h3>
++
++                                <p class="mt-2 text-sm text-gray-600">
++                                    Webhook Type: Standard
++                                </p>
++
++                                <p class="mt-2 text-sm text-gray-600">
++                                    Copy the generated webhook URL into the messaging
++                                    settings for this number in the 14IP portal.
++                                </p>
++
++                                <div v-if="webhookUrl" class="mt-3">
++                                    <input
++                                        :type="showWebhook ? 'text' : 'password'"
++                                        :value="webhookUrl"
++                                        readonly
++                                        autocomplete="off"
++                                        class="block w-full rounded-md border-gray-300 text-sm"
++                                    />
++
++                                    <div class="mt-3 flex flex-wrap gap-2">
++                                        <button type="button"
++                                            class="rounded-md border bg-white px-3 py-2 text-sm"
++                                            @click="showWebhook = !showWebhook">
++                                            {{ showWebhook ? 'Hide URL' : 'Show URL' }}
++                                        </button>
++
++                                        <button type="button"
++                                            class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                            @click="copyWebhook">
++                                            Copy Webhook URL
++                                        </button>
++                                    </div>
++                                </div>
++
++                                <div class="mt-3 flex flex-wrap gap-2">
++                                    <button type="button"
++                                        :disabled="webhookBusy"
++                                        class="rounded-md border bg-white px-3 py-2 text-sm"
++                                        @click="manageWebhook('show')">
++                                        Load Webhook URL
++                                    </button>
++
++                                    <button v-if="!webhookUrl" type="button"
++                                        :disabled="webhookBusy"
++                                        class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white"
++                                        @click="generateWebhook">
++                                        Generate Webhook Token
++                                    </button>
++
++                                    <button v-if="webhookUrl" type="button"
++                                        :disabled="webhookBusy"
++                                        class="rounded-md border border-red-300 px-3 py-2 text-sm text-red-700"
++                                        @click="rotateWebhook">
++                                        Regenerate Token
++                                    </button>
++                                </div>
++
++                                <p v-if="webhookNotice"
++                                    class="mt-2 text-sm text-gray-700">
++                                    {{ webhookNotice }}
++                                </p>
++
++                                <p class="mt-3 text-xs text-gray-500">
++                                    Generating or replacing a token may invalidate
++                                    the existing webhook URL. Update the 14IP portal
++                                    immediately afterward.
++                                </p>
++                            </div>
++
++
+                         </DialogPanel>
+@@ -134,3 +358,4 @@ import { clearServerFormErrors } from '../../../composables/serverFormErrors.js'
+ import { trans } from '@i18n';
+-import { ref } from "vue";
++import { ref, watch, computed } from "vue";
++import axios from "axios";
+ import MessageDeliveryFields from './MessageDeliveryFields.vue';
+@@ -251,2 +476,225 @@ const handleError = (error, details, form$) => {
+ 
++
++const webhookUrl = ref('')
++const showWebhook = ref(false)
++const webhookBusy = ref(false)
++const webhookNotice = ref('')
++
++const resetWebhook = () => {
++    webhookUrl.value = ''
++    showWebhook.value = false
++    webhookNotice.value = ''
++}
++
++watch(
++    () => [props.show, props.options?.item?.sms_destination_uuid],
++    resetWebhook
++)
++
++const manageWebhook = async (action) => {
++    const endpoint = props.options?.routes?.fourteenip_webhook
++    if (!endpoint || webhookBusy.value) return
++
++    webhookBusy.value = true
++    webhookNotice.value = ''
++    webhookUrl.value = ''
++    showWebhook.value = false
++
++    try {
++        const response = await axios.post(endpoint, { action })
++        webhookUrl.value = response.data.webhook_url || ''
++        webhookNotice.value = webhookUrl.value
++            ? 'Webhook URL ready.'
++            : 'No individual token has been generated.'
++    } catch {
++        webhookNotice.value = 'Unable to manage webhook credentials.'
++    } finally {
++        webhookBusy.value = false
++    }
++}
++
++const generateWebhook = () => {
++    if (window.confirm(
++        'Generate an individual webhook token? Update the 14IP portal afterward.'
++    )) {
++        manageWebhook('generate')
++    }
++}
++
++const rotateWebhook = () => {
++    if (window.confirm(
++        'Replace this token? The previous webhook URL will stop working.'
++    )) {
++        manageWebhook('rotate')
++    }
++}
++
++const copyWebhook = async () => {
++    try {
++        await navigator.clipboard.writeText(webhookUrl.value)
++        webhookNotice.value = 'Webhook URL copied.'
++    } catch {
++        webhookNotice.value = 'Copy failed. Show the URL and copy it manually.'
++    }
++}
++
++
++
++const profiles = ref([])
++const profilesLoaded = ref(false)
++const selectedProfile = ref('')
++const assignedProfile = ref('')
++const profileBusy = ref(false)
++const profileNotice = ref('')
++const profileEditor = ref('')
++const editingProfileUuid = ref('')
++const profileName = ref('')
++const profileToken = ref('')
++const profileEnabled = ref(true)
++
++let profileGeneration = 0
++
++const assignedProfileName = computed(() =>
++    profiles.value.find(
++        p => p.profile_uuid === assignedProfile.value
++    )?.name || ''
++)
++
++const closeProfileEditor = () => {
++    profileEditor.value = ''
++    editingProfileUuid.value = ''
++    profileName.value = ''
++    profileToken.value = ''
++    profileEnabled.value = true
++}
++
++const resetProfiles = () => {
++    profileGeneration++
++    profiles.value = []
++    profilesLoaded.value = false
++    selectedProfile.value = ''
++    assignedProfile.value = ''
++    profileBusy.value = false
++    profileNotice.value = ''
++    closeProfileEditor()
++}
++
++watch(
++    () => [props.show, props.options?.item?.sms_destination_uuid],
++    resetProfiles,
++    { flush: 'sync' }
++)
++
++const manageProfile = async (action, fields = {}) => {
++    const endpoint = props.options?.routes?.fourteenip_profiles
++
++    if (!endpoint || profileBusy.value) return false
++
++    const generation = profileGeneration
++
++    profileBusy.value = true
++    profileNotice.value = ''
++
++    try {
++        const response = await axios.post(
++            endpoint,
++            { action, ...fields }
++        )
++
++        if (generation !== profileGeneration) return false
++
++        profiles.value = response.data.profiles || []
++        assignedProfile.value =
++            response.data.assigned_profile_uuid || ''
++        selectedProfile.value = assignedProfile.value
++        profilesLoaded.value = true
++
++        profileNotice.value = action === 'list'
++            ? 'Trunking profiles loaded.'
++            : 'Trunking profile settings saved.'
++
++        return true
++
++    } catch {
++        if (generation === profileGeneration) {
++            profileNotice.value =
++                'Unable to save or load trunking profiles. Check permissions and profile details.'
++        }
++
++        return false
++
++    } finally {
++        if (generation === profileGeneration) {
++            profileBusy.value = false
++        }
++    }
++}
++
++const assignProfile = () => manageProfile('assign', {
++    profile_uuid: selectedProfile.value || null
++})
++
++const newProfile = () => {
++    closeProfileEditor()
++    profileEditor.value = 'create'
++}
++
++const editProfile = () => {
++    const profile = profiles.value.find(
++        p => p.profile_uuid === selectedProfile.value
++    )
++
++    if (!profile) return
++
++    closeProfileEditor()
++
++    profileEditor.value = 'update'
++    editingProfileUuid.value = profile.profile_uuid
++    profileName.value = profile.name
++    profileEnabled.value = profile.enabled
++}
++
++const saveProfile = async () => {
++    if (!profileName.value.trim()) {
++        profileNotice.value = 'Enter a profile name.'
++        return
++    }
++
++    if (profileEditor.value === 'create'
++        && !profileToken.value.trim()) {
++        profileNotice.value = 'Enter the SIP Trunk Token.'
++        return
++    }
++
++    const fields = {
++        name: profileName.value,
++        enabled: profileEnabled.value,
++    }
++
++    if (profileEditor.value === 'update') {
++        if (!window.confirm(
++            'Update this shared profile? All assigned telephone numbers may be affected.'
++        )) return
++
++        fields.profile_uuid = editingProfileUuid.value
++    }
++
++    if (profileToken.value.trim()) {
++        fields.api_token = profileToken.value.trim()
++    }
++
++    profileToken.value = ''
++
++    const generation = profileGeneration
++    const success = await manageProfile(
++        profileEditor.value,
++        fields
++    )
++
++    if (success && generation === profileGeneration) {
++        closeProfileEditor()
++    }
++}
++
++
+ </script>
+diff --git a/routes/api.php b/routes/api.php
+index 3d13571..75e8793 100644
+--- a/routes/api.php
++++ b/routes/api.php
+@@ -1040,2 +1040,4 @@ Route::group(['middleware' => ['auth:sanctum', 'api.cookie.auth']], function ()
+     Route::delete('/message-settings/{setting}/opt-outs/{optOut}', [\App\Http\Controllers\MessageOptOutController::class, 'destroy'])->whereUuid('optOut')->name('messages.opt-outs.destroy');
++    Route::post('/message-settings/{setting}/14ip-webhook', [MessageSettingsController::class, 'fourteenIpWebhook'])->name('messages.settings.14ip.webhook');
++    Route::post('/message-settings/{setting}/14ip-profiles', [\App\Http\Controllers\FourteenIpProfileController::class, 'manage'])->name('messages.settings.14ip.profiles');
+     Route::get('/message-settings/data', [MessageSettingsController::class, 'getData'])->name('messages.settings.data');
+diff --git a/routes/web.php b/routes/web.php
+index 75583e5..d6b1b4d 100644
+--- a/routes/web.php
++++ b/routes/web.php
+@@ -117,2 +117,3 @@ Route::webhooks('webhook/apidaze/sms', 'apidaze_messaging');
+ Route::webhooks('webhook/bulkvs/sms', 'bulkvs_messaging');
++Route::webhooks('webhook/14ip/sms', 'fourteenip_messaging');
+ Route::webhooks('webhook/voipms/sms', 'voipms_messaging');

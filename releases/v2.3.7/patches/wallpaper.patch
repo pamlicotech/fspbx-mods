@@ -1,0 +1,4677 @@
+diff --git a/app/Http/Controllers/DeviceWallpaperController.php b/app/Http/Controllers/DeviceWallpaperController.php
+new file mode 100644
+index 0000000..6f3db0b
+--- /dev/null
++++ b/app/Http/Controllers/DeviceWallpaperController.php
+@@ -0,0 +1,358 @@
++<?php
++
++namespace App\Http\Controllers;
++
++use App\Models\Wallpaper\WallpaperLibrary;
++use App\Services\Wallpaper\ImageService;
++use App\Services\Wallpaper\InventoryService;
++use App\Services\Wallpaper\WallpaperDefaultService;
++use App\Services\Wallpaper\WallpaperService;
++use App\Services\Auth\PermissionService;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Str;
++use Illuminate\Validation\Rule;
++
++class DeviceWallpaperController extends Controller
++{
++    private function device(
++        Request $request,
++        string $deviceUuid
++    ): object {
++        abort_unless(Str::isUuid($deviceUuid), 404);
++
++        $user = $request->user();
++        $permissions = app(PermissionService::class);
++
++        abort_unless(
++            $user &&
++            $permissions->userHasPermission(
++                $user,
++                'domain_all',
++                (string) $user->domain_uuid
++            ) &&
++            userCheckPermission('device_edit'),
++            403
++        );
++
++        $device = DB::table('v_devices as d')
++            ->leftJoin(
++                'provisioning_templates as p',
++                'd.device_template_uuid',
++                '=',
++                'p.template_uuid'
++            )
++            ->leftJoin('wallpaper_device_assignments as a', function ($join) {
++                $join->on('a.device_uuid', '=', 'd.device_uuid')
++                    ->on('a.domain_uuid', '=', 'd.domain_uuid');
++            })
++            ->where('d.device_uuid', $deviceUuid)
++            ->select(
++                'd.device_uuid',
++                'd.domain_uuid',
++                'd.device_vendor',
++                'd.device_model',
++                'a.model_override',
++                'd.device_provisioned_agent',
++                'p.name as template_name'
++            )
++            ->first();
++
++        abort_unless($device, 404);
++
++        abort_unless(
++            Str::isUuid((string) $device->domain_uuid)
++            && $permissions->userCanAccessDomain(
++                $user,
++                (string) $device->domain_uuid
++            ),
++            403
++        );
++
++        return $device;
++    }
++
++    private function inventory(): InventoryService
++    {
++        return new InventoryService(
++            config('phone-display-profiles', [])
++        );
++    }
++
++    private function libraries(object $device)
++    {
++        return WallpaperLibrary::query()
++            ->where(function ($query) use ($device) {
++                $query->whereNull('domain_uuid')
++                    ->orWhere(
++                        'domain_uuid',
++                        $device->domain_uuid
++                    );
++            });
++    }
++
++    private function service(): WallpaperService
++    {
++        return new WallpaperService(
++            new ImageService(),
++            public_path()
++        );
++    }
++
++    public function show(
++        Request $request,
++        string $deviceUuid
++    ) {
++        $device = $this->device(
++            $request, $deviceUuid
++        );
++
++        $inventory = $this->inventory();
++        $info = $inventory->identify((array) $device);
++
++        $resolution = $info['resolution'];
++
++        $assignment = DB::table(
++            'wallpaper_device_assignments'
++        )
++            ->where('device_uuid', $deviceUuid)
++            ->where('domain_uuid', $device->domain_uuid)
++            ->first();
++
++        $service = $this->service();
++
++        $libraries = $this->libraries($device)
++            ->orderBy('name')
++            ->get()
++            ->map(function ($library) use (
++                $resolution,
++                $service
++            ) {
++                $variant = $resolution
++                    ? $library->variants()
++                        ->where('width', $resolution[0])
++                        ->where('height', $resolution[1])
++                        ->first()
++                    : null;
++
++                $path = $variant?->activePath();
++
++                return [
++                    'library_uuid' =>
++                        $library->library_uuid,
++                    'name' => $library->name,
++                    'scope' => $library->domain_uuid
++                        ? 'customer'
++                        : 'global',
++                    'ready' => $path &&
++                        is_readable(public_path($path)),
++                    'has_master' =>
++                        (bool) $library->master_path,
++                    'master_preview' => $library->master_path
++                        ? $service->publicUrl(
++                            $library->master_path,
++                            config('app.url')
++                        )
++                        : null,
++                    'preview' => $path
++                        ? $service->publicUrl(
++                            $path,
++                            config('app.url')
++                        )
++                        : null,
++                ];
++            })
++            ->values();
++
++        // FSPBX_WALLPAPER_DEVICE_PREVIEW_V1
++        $defaults = app(
++            WallpaperDefaultService::class
++        );
++
++        $customer = $defaults->getDefault(
++            (string) $device->domain_uuid
++        );
++
++        $inherited = $customer['mode'] === 'inherit'
++            ? $defaults->getDefault(null)
++            : $customer;
++
++        $inheritedLibrary = $inherited['mode'] === 'library'
++            ? $libraries->firstWhere(
++                'library_uuid',
++                $inherited['library_uuid']
++            )
++            : null;
++
++        $inheritedPreview = [
++            'source' => $inheritedLibrary
++                ? ($customer['mode'] === 'inherit'
++                    ? 'Global default'
++                    : 'Customer default')
++                : 'No managed default',
++            'library' => $inheritedLibrary,
++        ];
++        // FSPBX_WALLPAPER_DEVICE_PREVIEW_V1_END
++
++        return response()->json([
++            'inherited_preview' => $inheritedPreview,
++            'device_uuid' => $deviceUuid,
++            'phone' => $info,
++            'automatic_phone' => $inventory->identify(array_replace(
++                (array) $device,
++                ['model_override' => null]
++            )),
++            'display_models' => (object) $inventory->modelsForVendor(
++                (string) $device->device_vendor
++            ),
++            'libraries' => $libraries,
++            'assignment' => [
++                'model_override' => $device->model_override,
++                'mode' => $assignment?->mode
++                    ?? 'inherit',
++                'library_uuid' =>
++                    $assignment?->library_uuid,
++            ],
++            'provisioning_enabled' => false,
++        ]);
++    }
++
++    public function save(
++        Request $request,
++        string $deviceUuid
++    ) {
++        $device = $this->device(
++            $request, $deviceUuid
++        );
++
++        $inventory = $this->inventory();
++        $models = $inventory->modelsForVendor((string) $device->device_vendor);
++
++        $data = $request->validate([
++            'model_override' => ['nullable', 'string', Rule::in(array_keys($models))],
++            'mode' => 'required|in:inherit,library,unmanaged',
++            'library_uuid' =>
++                'nullable|required_if:mode,library|uuid',
++        ]);
++
++        $modelOverride = array_key_exists('model_override', $data)
++            ? $data['model_override']
++            : $device->model_override;
++        $info = $inventory->identify(array_replace(
++            (array) $device,
++            ['model_override' => $modelOverride]
++        ));
++
++        $libraryUuid = null;
++        $library = null;
++
++        if ($data['mode'] === 'library') {
++            abort_unless(
++                $info['status'] === 'identified',
++                422,
++                'Telephone display resolution is unknown.'
++            );
++
++            $library = $this->libraries($device)
++                ->whereKey($data['library_uuid'])
++                ->firstOrFail();
++
++            $libraryUuid = $library->library_uuid;
++        } elseif ($data['mode'] === 'inherit' &&
++            ($modelOverride !== null || $device->model_override !== null)
++        ) {
++            $library = app(WallpaperDefaultService::class)
++                ->resolveInherited((string) $device->domain_uuid)['library'];
++        }
++
++        if ($library && $info['status'] === 'identified') {
++            [$width, $height] = $info['resolution'];
++
++            try {
++                $this->service()->ensureSize(
++                    $library,
++                    $width,
++                    $height
++                );
++            } catch (\Throwable $e) {
++                report($e);
++
++                abort(
++                    422,
++                    'Unable to generate wallpaper. Check the selected library.'
++                );
++            }
++        }
++
++        DB::transaction(function () use (
++            $device,
++            $deviceUuid,
++            $data,
++            $modelOverride,
++            $libraryUuid
++        ) {
++            $current = DB::table('v_devices')
++                ->where('device_uuid', $deviceUuid)
++                ->lockForUpdate()
++                ->first();
++
++            abort_unless(
++                $current &&
++                (string) $current->domain_uuid ===
++                (string) $device->domain_uuid &&
++                $current->device_vendor === $device->device_vendor,
++                409,
++                'Device account or vendor changed. Reload the editor.'
++            );
++
++            $existing = DB::table(
++                'wallpaper_device_assignments'
++            )
++                ->where('device_uuid', $deviceUuid)
++                ->first();
++
++            DB::table(
++                'wallpaper_device_assignments'
++            )->updateOrInsert(
++                ['device_uuid' => $deviceUuid],
++                [
++                    'domain_uuid' => $device->domain_uuid,
++                    'library_uuid' => $libraryUuid,
++                    'mode' => $data['mode'],
++                    'model_override' => $modelOverride,
++                    'created_at' =>
++                        $existing?->created_at ?? now(),
++                    'updated_at' => now(),
++                ]
++            );
++        });
++
++        // FSPBX_WALLPAPER_AUTO_SYNC_V1
++        // The assignment has already been committed.
++        try {
++            $sync = app(
++                \App\Services\Wallpaper\WallpaperSyncService::class
++            )->synchronize(
++                $deviceUuid,
++                (string) $device->domain_uuid
++            );
++        } catch (\Throwable $e) {
++            report($e);
++
++            $sync = [
++                'status' => 'failed',
++                'queued' => 0,
++            ];
++        }
++
++        $result = $this->show(
++            $request,
++            $deviceUuid
++        )->getData(true);
++
++        $result['sync'] = $sync;
++
++        return response()->json($result);
++        // FSPBX_WALLPAPER_AUTO_SYNC_V1_END
++    }
++}
+diff --git a/app/Http/Controllers/ProvisioningController.php b/app/Http/Controllers/ProvisioningController.php
+index 3439e46..8b589eb 100644
+--- a/app/Http/Controllers/ProvisioningController.php
++++ b/app/Http/Controllers/ProvisioningController.php
+@@ -410,2 +410,23 @@ class ProvisioningController extends Controller
+ 
++            // FSPBX_WALLPAPER_MANAGER_PROVISION_V1
++            try {
++                if (in_array(
++                    $vars['flavor'] ?? '',
++                    ['mac.cfg', 'mac.xml'],
++                    true
++                )) {
++                    $vars['settings'] = app(
++                        \App\Services\Wallpaper\ProvisioningWallpaperResolver::class
++                    )->resolve(
++                        $device,
++                        $tpl,
++                        $vars['settings'] ?? []
++                    );
++                }
++            } catch (\Throwable $e) {
++                // Wallpaper failures must not prevent provisioning.
++                report($e);
++            }
++            // FSPBX_WALLPAPER_MANAGER_PROVISION_V1_END
++
+             $body = Blade::render($tpl->content, $vars);
+diff --git a/app/Http/Controllers/WallpaperManagerController.php b/app/Http/Controllers/WallpaperManagerController.php
+new file mode 100644
+index 0000000..8c0e7b4
+--- /dev/null
++++ b/app/Http/Controllers/WallpaperManagerController.php
+@@ -0,0 +1,509 @@
++<?php
++
++namespace App\Http\Controllers;
++
++use App\Models\Wallpaper\WallpaperLibrary;
++use App\Services\Wallpaper\ImageService;
++use App\Services\Wallpaper\InventoryService;
++use App\Services\Wallpaper\WallpaperService;
++use App\Services\Wallpaper\WallpaperDefaultService;
++use App\Services\Wallpaper\WallpaperUsageService;
++use App\Services\Auth\PermissionService;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Str;
++
++class WallpaperManagerController extends Controller
++{
++    private function scope(Request $request): ?string
++    {
++        $user = $request->user();
++        $permissions = app(PermissionService::class);
++
++        abort_unless(
++            $user &&
++            $permissions->userHasPermission(
++                $user,
++                'domain_all',
++                (string) $user->domain_uuid
++            ),
++            403
++        );
++
++        $scope = $request->validate([
++            'scope' => 'nullable|in:domain,global',
++        ])['scope'] ?? 'domain';
++
++        if ($scope === 'global') {
++            return null;
++        }
++
++        $domain = (string) session('domain_uuid');
++
++        abort_unless(
++            Str::isUuid($domain) &&
++            $permissions->userCanAccessDomain(
++                $user, $domain
++            ),
++            403
++        );
++
++        return $domain;
++    }
++
++    private function libraries(?string $domain)
++    {
++        $query = WallpaperLibrary::query();
++
++        return $domain === null
++            ? $query->whereNull('domain_uuid')
++            : $query->where('domain_uuid', $domain);
++    }
++
++    private function service(): WallpaperService
++    {
++        return new WallpaperService(
++            new ImageService(),
++            public_path()
++        );
++    }
++
++    private function inventory(?string $domain): array
++    {
++        $query = DB::table('v_devices as d')
++            ->leftJoin(
++                'provisioning_templates as p',
++                'd.device_template_uuid',
++                '=',
++                'p.template_uuid'
++            )
++            ->leftJoin('wallpaper_device_assignments as a', function ($join) {
++                $join->on('a.device_uuid', '=', 'd.device_uuid')
++                    ->on('a.domain_uuid', '=', 'd.domain_uuid');
++            })
++            ->select(
++                'd.device_vendor',
++                'd.device_model',
++                'a.model_override',
++                'd.device_provisioned_agent',
++                'p.name as template_name'
++            );
++
++        if ($domain !== null) {
++            $query->where('d.domain_uuid', $domain);
++        }
++
++        $scanner = new InventoryService(
++            config('phone-display-profiles', [])
++        );
++
++        return $scanner->summarize($query->get());
++    }
++
++    public function index(Request $request)
++    {
++        $domain = $this->scope($request);
++        $scope = $domain === null ? 'global' : 'domain';
++
++        $data = $request->validate([
++            'library' => 'nullable|uuid',
++        ]);
++
++        $libraries = $this->libraries($domain)
++            ->orderBy('name')
++            ->get();
++
++        $library = isset($data['library'])
++            ? $this->libraries($domain)
++                ->whereKey($data['library'])
++                ->firstOrFail()
++            : $libraries->first();
++
++        $inventory = $this->inventory($domain);
++
++        // FSPBX_WALLPAPER_USAGE_V1
++        $usage = $library
++            ? app(WallpaperUsageService::class)->summarize($library)
++            : null;
++
++        $variants = $library
++            ? $library->variants()->get()
++            : collect();
++
++        $sizes = $inventory['resolutions'];
++
++        foreach ($variants as $variant) {
++            $key = $variant->width . 'x' .
++                $variant->height;
++
++            if (!isset($sizes[$key])) {
++                $sizes[$key] = [
++                    'width' => $variant->width,
++                    'height' => $variant->height,
++                    'quantity' => 0,
++                ];
++            }
++        }
++
++        uasort($sizes, fn ($a, $b) =>
++            ($a['width'] * $a['height']) <=>
++            ($b['width'] * $b['height'])
++        );
++
++        // FSPBX_WALLPAPER_NATIVE_UI_V1
++        if (!$request->boolean('legacy')) {
++            $service = $this->service();
++            $baseUrl = config('app.url');
++
++            $variantMap = $variants->keyBy(
++                fn ($v) => $v->width . 'x' . $v->height
++            );
++
++            $nativeSizes = [];
++
++            foreach ($sizes as $key => $size) {
++                $variant = $variantMap->get($key);
++                $path = $variant?->activePath();
++
++                $nativeSizes[] = [
++                    'key' => $key,
++                    'width' => $size['width'],
++                    'height' => $size['height'],
++                    'quantity' => $size['quantity'],
++                    'assigned_quantity' =>
++                        $usage['resolutions'][$key]['quantity'] ?? 0,
++                    'has_variant' => $variant !== null,
++                    'custom_enabled' =>
++                        (bool) $variant?->custom_enabled,
++                    'has_custom' =>
++                        !empty($variant?->custom_path),
++                    'url' => $path
++                        ? $service->publicUrl($path, $baseUrl)
++                        : null,
++                ];
++            }
++
++            return \Inertia\Inertia::render(
++                'WallpaperManager',
++                [
++                    'scope' => $scope,
++                    'domainName' => $domain === null
++                        ? 'Global Wallpapers'
++                        : session('domain_name'),
++                    'libraries' => $libraries,
++                    'library' => $library,
++                    'inventory' => $inventory,
++                    'usage' => $usage,
++                    'defaultSettings' => app(
++                        WallpaperDefaultService::class
++                    )->getDefault($domain),
++                    'globalDefault' => app(
++                        WallpaperDefaultService::class
++                    )->getDefault(null),
++                    'sizes' => $nativeSizes,
++                    'masterUrl' => $library?->master_path
++                        ? $service->publicUrl(
++                            $library->master_path,
++                            $baseUrl
++                        )
++                        : null,
++                    'indexUrl' => route(
++                        'wallpaper-manager.index'
++                    ),
++                    'actionUrl' => route(
++                        'wallpaper-manager.action',
++                        ['native' => 1]
++                    ),
++                    'status' => session('status'),
++                ]
++            );
++        }
++        // FSPBX_WALLPAPER_NATIVE_UI_V1_END
++
++        return view('wallpaper-manager.index', [
++            'scope' => $scope,
++            'domainName' => $domain === null
++                ? 'Global Wallpapers'
++                : session('domain_name'),
++            'libraries' => $libraries,
++            'library' => $library,
++            'inventory' => $inventory,
++            'sizes' => $sizes,
++            'variants' => $variants->keyBy(
++                fn ($v) => $v->width . 'x' .
++                    $v->height
++            ),
++            'service' => $this->service(),
++            'baseUrl' => config('app.url'),
++        ]);
++    }
++
++    public function action(Request $request)
++    {
++        $domain = $this->scope($request);
++        $scope = $domain === null ? 'global' : 'domain';
++
++        $data = $request->validate([
++            'action' => 'required|in:create,master,generate,generate_all,custom,revert,restore,resize_mode,delete_size,set_default',
++            'library' => 'nullable|uuid',
++        ]);
++
++        // FSPBX_WALLPAPER_DEFAULT_SETTINGS_V1
++        if ($data['action'] === 'set_default') {
++            $input = $request->validate([
++                'default_mode' =>
++                    $domain === null
++                        ? 'required|in:library,unmanaged'
++                        : 'required|in:inherit,library,unmanaged',
++
++                'default_library_uuid' =>
++                    'nullable|required_if:default_mode,library|uuid',
++            ]);
++
++            try {
++                $uuid = null;
++
++                if ($input['default_mode'] === 'library') {
++                    $selected = $this->libraries($domain)
++                        ->whereKey($input['default_library_uuid'])
++                        ->firstOrFail();
++
++                    abort_unless(
++                        $selected->master_path,
++                        422,
++                        'The selected library requires a master image.'
++                    );
++
++                    $this->service()->generateRequired(
++                        $selected,
++                        $this->inventory($domain)
++                    );
++
++                    $uuid = $selected->library_uuid;
++                }
++
++                app(
++                    WallpaperDefaultService::class
++                )->setDefault(
++                    $domain,
++                    $input['default_mode'],
++                    $uuid
++                );
++
++            } catch (\Throwable $e) {
++                report($e);
++
++                return back()->withErrors([
++                    'wallpaper' =>
++                        'Unable to save default wallpaper. Verify the selected library and image files.',
++                ]);
++            }
++
++            return redirect()->route(
++                'wallpaper-manager.index',
++                [
++                    'scope' => $scope,
++                    'library' => $data['library'] ?? null,
++                    'native' => 1,
++                ]
++            )->with(
++                'status',
++                'Default wallpaper saved. No synchronization requests were sent.'
++            );
++        }
++        // FSPBX_WALLPAPER_DEFAULT_SETTINGS_V1_END
++
++        if ($data['action'] === 'create') {
++            $input = $request->validate([
++                'name' => 'required|string|max:150',
++            ]);
++
++            $library = WallpaperLibrary::create([
++                'domain_uuid' => $domain,
++                'name' => $input['name'],
++                'resize_mode' => 'fit',
++                'enabled' => false,
++            ]);
++
++            return redirect()->route(
++                'wallpaper-manager.index',
++                [
++                    'scope' => $scope,
++                    'library' => $library->library_uuid,
++                'native' => $request->boolean('native') ? 1 : null,
++                ]
++            )->with('status', 'Wallpaper library created.');
++        }
++
++        abort_unless(!empty($data['library']), 422);
++
++        $library = $this->libraries($domain)
++            ->whereKey($data['library'])
++            ->firstOrFail();
++
++        $service = $this->service();
++
++        if (in_array(
++            $data['action'],
++            ['generate', 'custom', 'revert', 'restore', 'delete_size'],
++            true
++        )) {
++            $size = $request->validate([
++                'width' => 'required|integer|min:1|max:4096',
++                'height' => 'required|integer|min:1|max:4096',
++            ]);
++
++            $width = (int) $size['width'];
++            $height = (int) $size['height'];
++        }
++
++        if (in_array(
++            $data['action'],
++            ['master', 'custom'],
++            true
++        )) {
++            $request->validate([
++                'image' => 'required|file|image|mimes:png,jpg,jpeg|max:20480',
++            ]);
++
++            $source = $request
++                ->file('image')
++                ->getRealPath();
++        }
++
++        $message = 'Wallpaper updated successfully.';
++
++        try {
++            switch ($data['action']) {
++                case 'master':
++                    $library = $service->setMaster(
++                        $library, $source
++                    );
++
++                    try {
++                        $service->generateRequired(
++                            $library,
++                            $this->inventory($domain)
++                        );
++
++                        $message =
++                            'Master uploaded and required sizes generated.';
++                    } catch (\Throwable $e) {
++                        report($e);
++
++                        $message =
++                            'Master saved, but some sizes could not be generated. Review the application log.';
++                    }
++                    break;
++
++                case 'generate':
++                    $service->ensureSize(
++                        $library, $width, $height
++                    );
++                    break;
++
++                case 'generate_all':
++                    $service->generateRequired(
++                        $library,
++                        $this->inventory($domain),
++                        true
++                    );
++
++                    $message =
++                        'Required sizes regenerated. Custom images protected.';
++                    break;
++
++                case 'custom':
++                    $service->setCustom(
++                        $library,
++                        $width,
++                        $height,
++                        $source
++                    );
++
++                    $message =
++                        'Protected custom wallpaper saved.';
++                    break;
++
++                case 'revert':
++                    $service->revert(
++                        $library, $width, $height
++                    );
++
++                    $message =
++                        'Wallpaper reverted to current master.';
++                    break;
++
++                case 'restore':
++                    $service->restoreCustom(
++                        $library, $width, $height
++                    );
++
++                    $message =
++                        'Previous custom wallpaper restored.';
++                    break;
++
++                case 'delete_size':
++                    $usage = app(
++                        WallpaperUsageService::class
++                    )->summarize($library);
++
++                    $key = $width . 'x' . $height;
++
++                    $quantity = (int) (
++                        $usage['resolutions'][$key]['quantity']
++                        ?? 0
++                    );
++
++                    if ($quantity > 0) {
++                        throw \Illuminate\Validation\ValidationException::withMessages([
++                            'wallpaper' =>
++                                "Cannot delete this resolution. It is assigned to {$quantity} configured phones.",
++                        ]);
++                    }
++
++                    $deleted = $service->deleteSize(
++                        $library, $width, $height
++                    );
++
++                    $message = $deleted
++                        ? 'Resolution deleted. Existing image URLs preserved.'
++                        : 'Resolution does not exist.';
++
++                    break;
++
++                case 'resize_mode':
++                    $mode = $request->validate([
++                        'resize_mode' =>
++                            'required|in:fit,crop,stretch',
++                    ]);
++
++                    $library->update($mode);
++
++                    $message =
++                        'Resize mode updated. Generate required sizes to apply.';
++                    break;
++            }
++        } catch (
++            \Illuminate\Validation\ValidationException $e
++        ) {
++            throw $e;
++        } catch (\Throwable $e) {
++            report($e);
++
++            return back()->withErrors([
++                'wallpaper' =>
++                    'Wallpaper operation failed. Check the image dimensions and application log.',
++            ]);
++        }
++
++        return redirect()->route(
++            'wallpaper-manager.index',
++            [
++                'scope' => $scope,
++                'library' => $library->library_uuid,
++                'native' => $request->boolean('native') ? 1 : null,
++            ]
++        )->with('status', $message);
++    }
++}
+diff --git a/app/Models/Wallpaper/WallpaperDisplayProfile.php b/app/Models/Wallpaper/WallpaperDisplayProfile.php
+new file mode 100644
+index 0000000..07c53f0
+--- /dev/null
++++ b/app/Models/Wallpaper/WallpaperDisplayProfile.php
+@@ -0,0 +1,37 @@
++<?php
++
++namespace App\Models\Wallpaper;
++
++use Illuminate\Database\Eloquent\Model;
++use Illuminate\Database\Eloquent\Concerns\HasUuids;
++
++class WallpaperDisplayProfile extends Model
++{
++    use HasUuids;
++
++    protected $table = 'wallpaper_display_profiles';
++    protected $primaryKey = 'profile_uuid';
++
++    public $incrementing = false;
++    protected $keyType = 'string';
++
++    protected $fillable = [
++        'vendor',
++        'model',
++        'width',
++        'height',
++        'wallpaper_supported',
++        'image_format',
++        'max_file_size',
++        'enabled',
++        'notes',
++    ];
++
++    protected $casts = [
++        'width' => 'integer',
++        'height' => 'integer',
++        'max_file_size' => 'integer',
++        'wallpaper_supported' => 'boolean',
++        'enabled' => 'boolean',
++    ];
++}
+diff --git a/app/Models/Wallpaper/WallpaperLibrary.php b/app/Models/Wallpaper/WallpaperLibrary.php
+new file mode 100644
+index 0000000..93e73e9
+--- /dev/null
++++ b/app/Models/Wallpaper/WallpaperLibrary.php
+@@ -0,0 +1,44 @@
++<?php
++
++namespace App\Models\Wallpaper;
++
++use Illuminate\Database\Eloquent\Model;
++use Illuminate\Database\Eloquent\Concerns\HasUuids;
++
++class WallpaperLibrary extends Model
++{
++    use HasUuids;
++
++    protected $table = 'wallpaper_libraries';
++    protected $primaryKey = 'library_uuid';
++
++    public $incrementing = false;
++    protected $keyType = 'string';
++
++    protected $fillable = [
++        'domain_uuid',
++        'name',
++        'description',
++        'master_path',
++        'master_hash',
++        'master_width',
++        'master_height',
++        'resize_mode',
++        'enabled',
++    ];
++
++    protected $casts = [
++        'enabled' => 'boolean',
++        'master_width' => 'integer',
++        'master_height' => 'integer',
++    ];
++
++    public function variants()
++    {
++        return $this->hasMany(
++            WallpaperVariant::class,
++            'library_uuid',
++            'library_uuid'
++        );
++    }
++}
+diff --git a/app/Models/Wallpaper/WallpaperVariant.php b/app/Models/Wallpaper/WallpaperVariant.php
+new file mode 100644
+index 0000000..a9de720
+--- /dev/null
++++ b/app/Models/Wallpaper/WallpaperVariant.php
+@@ -0,0 +1,66 @@
++<?php
++
++namespace App\Models\Wallpaper;
++
++use Illuminate\Database\Eloquent\Model;
++use Illuminate\Database\Eloquent\Concerns\HasUuids;
++
++class WallpaperVariant extends Model
++{
++    use HasUuids;
++
++    protected $table = 'wallpaper_variants';
++    protected $primaryKey = 'variant_uuid';
++
++    public $incrementing = false;
++    protected $keyType = 'string';
++
++    protected $fillable = [
++        'library_uuid',
++        'width',
++        'height',
++        'generated_path',
++        'generated_source_hash',
++        'custom_path',
++        'custom_enabled',
++    ];
++
++    protected $casts = [
++        'width' => 'integer',
++        'height' => 'integer',
++        'custom_enabled' => 'boolean',
++    ];
++
++    public function library()
++    {
++        return $this->belongsTo(
++            WallpaperLibrary::class,
++            'library_uuid',
++            'library_uuid'
++        );
++    }
++
++    public function activePath(): ?string
++    {
++        if ($this->custom_enabled &&
++            !empty($this->custom_path)) {
++            return $this->custom_path;
++        }
++
++        return $this->generated_path;
++    }
++
++    public function imageSource(): string
++    {
++        if ($this->custom_enabled &&
++            !empty($this->custom_path)) {
++            return 'custom';
++        }
++
++        if (!empty($this->generated_path)) {
++            return 'generated';
++        }
++
++        return 'missing';
++    }
++}
+diff --git a/app/Providers/AppServiceProvider.php b/app/Providers/AppServiceProvider.php
+index 52c51ce..fca10cc 100644
+--- a/app/Providers/AppServiceProvider.php
++++ b/app/Providers/AppServiceProvider.php
+@@ -95,2 +95,11 @@ class AppServiceProvider extends ServiceProvider
+     {
++        // FSPBX_WALLPAPER_MENU_V1
++        $this->app->make(\App\Support\ModuleMenuItems::class)
++            ->addToAdvanced(
++                'Wallpaper Manager',
++                '/wallpaper-manager',
++                'domain_all'
++            );
++        // FSPBX_WALLPAPER_MENU_V1_END
++
+         Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);
+diff --git a/app/Services/Wallpaper/ClearlyIpImageService.php b/app/Services/Wallpaper/ClearlyIpImageService.php
+new file mode 100644
+index 0000000..da0578b
+--- /dev/null
++++ b/app/Services/Wallpaper/ClearlyIpImageService.php
+@@ -0,0 +1,182 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++use GdImage;
++use RuntimeException;
++
++class ClearlyIpImageService
++{
++    private const MAX_BYTES = 95000;
++
++    public function prepare(
++        string $source,
++        int $width,
++        int $height
++    ): string {
++        if (!is_file($source) || !is_readable($source)) {
++            throw new RuntimeException(
++                'ClearlyIP wallpaper source unavailable.'
++            );
++        }
++
++        $info = getimagesize($source);
++
++        if (!$info ||
++            $info[2] !== IMAGETYPE_PNG ||
++            $info[0] !== $width ||
++            $info[1] !== $height ||
++            $width < 1 || $height < 1 ||
++            $width > 4096 || $height > 4096) {
++            throw new RuntimeException(
++                'Invalid ClearlyIP wallpaper dimensions or format.'
++            );
++        }
++
++        $hash = hash_file('sha256', $source);
++
++        if ($hash === false) {
++            throw new RuntimeException(
++                'Unable to hash wallpaper.'
++            );
++        }
++
++        $directory = dirname($source) . '/clearlyip';
++
++        $filename = sprintf(
++            'cip_%dx%d_%s.png',
++            $width,
++            $height,
++            substr($hash, 0, 24)
++        );
++
++        $destination = $directory . '/' . $filename;
++
++        if (strlen($filename) >= 48) {
++            throw new RuntimeException(
++                'ClearlyIP filename too long.'
++            );
++        }
++
++        if (is_file($destination) &&
++            $this->valid($destination, $width, $height)) {
++            return $destination;
++        }
++
++        if (!is_dir($directory) &&
++            !@mkdir($directory, 0755, true) &&
++            !is_dir($directory)) {
++            throw new RuntimeException(
++                'Unable to create ClearlyIP image directory.'
++            );
++        }
++
++        $temporary = tempnam($directory, '.cip_');
++
++        if ($temporary === false) {
++            throw new RuntimeException(
++                'Unable to create temporary image.'
++            );
++        }
++
++        try {
++            // Preserve original quality whenever possible.
++            if (filesize($source) <= self::MAX_BYTES) {
++                if (!copy($source, $temporary)) {
++                    throw new RuntimeException(
++                        'Unable to copy wallpaper.'
++                    );
++                }
++
++                if ($this->valid(
++                    $temporary, $width, $height
++                )) {
++                    $this->publish(
++                        $temporary, $destination
++                    );
++
++                    return $destination;
++                }
++            }
++
++            // Try maximum lossless PNG compression,
++            // followed by progressively smaller palettes.
++            foreach ([0, 256, 192, 128, 96, 64, 32, 16, 8, 4, 2] as $colors) {
++                $image = imagecreatefrompng($source);
++
++                if (!$image instanceof GdImage) {
++                    throw new RuntimeException(
++                        'Unable to load wallpaper.'
++                    );
++                }
++
++                try {
++                    if ($colors > 0) {
++                        if (!imagetruecolortopalette(
++                            $image, false, $colors
++                        )) {
++                            continue;
++                        }
++                    }
++
++                    if (!imagepng(
++                        $image, $temporary, 9
++                    )) {
++                        continue;
++                    }
++                } finally {
++                    imagedestroy($image);
++                }
++
++                if ($this->valid(
++                    $temporary, $width, $height
++                )) {
++                    $this->publish(
++                        $temporary, $destination
++                    );
++
++                    return $destination;
++                }
++            }
++
++            throw new RuntimeException(
++                'Unable to produce ClearlyIP wallpaper below 95 KB.'
++            );
++        } finally {
++            if (is_file($temporary)) {
++                unlink($temporary);
++            }
++        }
++    }
++
++    private function valid(
++        string $path,
++        int $width,
++        int $height
++    ): bool {
++        clearstatcache(true, $path);
++
++        $size = filesize($path);
++        $info = @getimagesize($path);
++
++        return $size !== false &&
++            $size > 0 &&
++            $size <= self::MAX_BYTES &&
++            $info &&
++            $info[2] === IMAGETYPE_PNG &&
++            $info[0] === $width &&
++            $info[1] === $height;
++    }
++
++    private function publish(
++        string $temporary,
++        string $destination
++    ): void {
++        if (!chmod($temporary, 0644) ||
++            !rename($temporary, $destination)) {
++            throw new RuntimeException(
++                'Unable to publish ClearlyIP wallpaper.'
++            );
++        }
++    }
++}
+diff --git a/app/Services/Wallpaper/ImageService.php b/app/Services/Wallpaper/ImageService.php
+new file mode 100644
+index 0000000..a047bd7
+--- /dev/null
++++ b/app/Services/Wallpaper/ImageService.php
+@@ -0,0 +1,192 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++use RuntimeException;
++use GdImage;
++
++class ImageService
++{
++    private const MAX_BYTES = 20971520;
++    private const MAX_PIXELS = 25000000;
++    private const MAX_OUTPUT = 4096;
++
++    private function load(string $source): GdImage
++    {
++        if (!is_file($source) ||
++            !is_readable($source) ||
++            filesize($source) > self::MAX_BYTES) {
++            throw new RuntimeException(
++                'Image is missing, unreadable or too large.'
++            );
++        }
++
++        $info = @getimagesize($source);
++
++        if (!$info ||
++            $info[0] * $info[1] > self::MAX_PIXELS) {
++            throw new RuntimeException(
++                'Invalid image or excessive dimensions.'
++            );
++        }
++
++        $image = match ($info[2]) {
++            IMAGETYPE_PNG => @imagecreatefrompng($source),
++            IMAGETYPE_JPEG => @imagecreatefromjpeg($source),
++            default => false,
++        };
++
++        if (!$image instanceof GdImage) {
++            throw new RuntimeException(
++                'Only valid PNG and JPEG images are supported.'
++            );
++        }
++
++        return $image;
++    }
++
++    private function save(
++        GdImage $image,
++        string $directory,
++        string $prefix
++    ): string {
++        if (!is_dir($directory) &&
++            !mkdir($directory, 0755, true) &&
++            !is_dir($directory)) {
++            throw new RuntimeException(
++                'Unable to create image directory.'
++            );
++        }
++
++        $filename = $prefix . '-' .
++            bin2hex(random_bytes(16)) . '.png';
++
++        $destination = $directory . '/' . $filename;
++        $temporary = tempnam($directory, '.image-');
++
++        if ($temporary === false) {
++            throw new RuntimeException(
++                'Unable to create temporary file.'
++            );
++        }
++
++        try {
++            if (!imagepng($image, $temporary, 6)) {
++                throw new RuntimeException(
++                    'Unable to encode image.'
++                );
++            }
++
++            chmod($temporary, 0644);
++
++            if (!rename($temporary, $destination)) {
++                throw new RuntimeException(
++                    'Unable to publish image.'
++                );
++            }
++        } finally {
++            if (is_file($temporary)) {
++                unlink($temporary);
++            }
++        }
++
++        return $destination;
++    }
++
++    public function import(
++        string $source,
++        string $directory
++    ): string {
++        $image = $this->load($source);
++
++        try {
++            imagesavealpha($image, true);
++
++            return $this->save(
++                $image,
++                $directory,
++                'original'
++            );
++        } finally {
++            imagedestroy($image);
++        }
++    }
++
++    public function resize(
++        string $source,
++        string $directory,
++        int $width,
++        int $height,
++        string $mode = 'fit'
++    ): string {
++        if ($width < 1 || $height < 1 ||
++            $width > self::MAX_OUTPUT ||
++            $height > self::MAX_OUTPUT) {
++            throw new RuntimeException(
++                'Invalid output resolution.'
++            );
++        }
++
++        if (!in_array(
++            $mode,
++            ['fit', 'crop', 'stretch'],
++            true
++        )) {
++            throw new RuntimeException(
++                'Invalid resize mode.'
++            );
++        }
++
++        $original = $this->load($source);
++        $output = imagecreatetruecolor($width, $height);
++
++        try {
++            $white = imagecolorallocate(
++                $output, 255, 255, 255
++            );
++
++            imagefill($output, 0, 0, $white);
++
++            $sw = imagesx($original);
++            $sh = imagesy($original);
++
++            if ($mode === 'stretch') {
++                $dw = $width;
++                $dh = $height;
++                $dx = 0;
++                $dy = 0;
++            } else {
++                $scale = $mode === 'crop'
++                    ? max($width / $sw, $height / $sh)
++                    : min($width / $sw, $height / $sh);
++
++                $dw = max(1, (int) round($sw * $scale));
++                $dh = max(1, (int) round($sh * $scale));
++                $dx = (int) floor(($width - $dw) / 2);
++                $dy = (int) floor(($height - $dh) / 2);
++            }
++
++            if (!imagecopyresampled(
++                $output,
++                $original,
++                $dx, $dy,
++                0, 0,
++                $dw, $dh,
++                $sw, $sh
++            )) {
++                throw new RuntimeException(
++                    'Image resizing failed.'
++                );
++            }
++
++            return $this->save(
++                $output,
++                $directory,
++                "{$width}x{$height}"
++            );
++        } finally {
++            imagedestroy($original);
++            imagedestroy($output);
++        }
++    }
++}
+diff --git a/app/Services/Wallpaper/InventoryService.php b/app/Services/Wallpaper/InventoryService.php
+new file mode 100644
+index 0000000..e418a36
+--- /dev/null
++++ b/app/Services/Wallpaper/InventoryService.php
+@@ -0,0 +1,145 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++class InventoryService
++{
++    private array $profiles;
++
++    public function __construct(array $profiles)
++    {
++        $this->profiles = $profiles;
++    }
++
++    private function normalize(string $value): string
++    {
++        return strtoupper(
++            preg_replace('/[^a-zA-Z0-9]/', '', $value)
++        );
++    }
++
++    public function modelsForVendor(string $vendor): array
++    {
++        return $this->profiles[strtolower(trim($vendor))] ?? [];
++    }
++
++    public function identify(array $device): array
++    {
++        $vendor = strtolower(trim(
++            (string) ($device['device_vendor'] ?? '')
++        ));
++
++        $profiles = $this->modelsForVendor($vendor);
++
++        $candidates = [
++            'manual' => $device['model_override'] ?? '',
++            'configured_model' =>
++                $device['device_model'] ?? '',
++            'template' =>
++                $device['template_name'] ?? '',
++            'user_agent' =>
++                $device['device_provisioned_agent'] ?? '',
++        ];
++
++        foreach ($candidates as $source => $candidate) {
++            $candidate = $this->normalize(
++                (string) $candidate
++            );
++
++            if ($candidate === '') {
++                continue;
++            }
++
++            foreach ($profiles as $model => $resolution) {
++                $normalizedModel = $this->normalize($model);
++
++                $matched = $source === 'user_agent'
++                    ? str_contains(
++                        $candidate,
++                        $normalizedModel
++                    )
++                    : $candidate === $normalizedModel;
++
++                if (!$matched) {
++                    continue;
++                }
++
++                return [
++                    'vendor' => $vendor,
++                    'model' => $model,
++                    'resolution' => $resolution,
++                    'source' => $source,
++                    'status' => $resolution === null
++                        ? 'no_display'
++                        : 'identified',
++                ];
++            }
++        }
++
++        return [
++            'vendor' => $vendor,
++            'model' => null,
++            'resolution' => null,
++            'source' => null,
++            'status' => 'unknown',
++        ];
++    }
++
++    public function summarize(iterable $devices): array
++    {
++        $result = [
++            'total' => 0,
++            'identified' => 0,
++            'unknown' => 0,
++            'no_display' => 0,
++            'resolutions' => [],
++            'models' => [],
++        ];
++
++        foreach ($devices as $device) {
++            $result['total']++;
++
++            $info = $this->identify((array) $device);
++
++            $result[$info['status']]++;
++
++            if ($info['status'] !== 'identified') {
++                continue;
++            }
++
++            [$width, $height] = $info['resolution'];
++
++            $key = "{$width}x{$height}";
++
++            if (!isset($result['resolutions'][$key])) {
++                $result['resolutions'][$key] = [
++                    'width' => $width,
++                    'height' => $height,
++                    'quantity' => 0,
++                    'models' => [],
++                ];
++            }
++
++            $result['resolutions'][$key]['quantity']++;
++
++            $model = $info['vendor'] . ' ' .
++                $info['model'];
++
++            if (!isset(
++                $result['resolutions'][$key]['models'][$model]
++            )) {
++                $result['resolutions'][$key]['models'][$model] = 0;
++            }
++
++            $result['resolutions'][$key]['models'][$model]++;
++
++            $result['models'][$model] =
++                ($result['models'][$model] ?? 0) + 1;
++        }
++
++        ksort($result['resolutions']);
++        ksort($result['models']);
++
++        return $result;
++    }
++}
+diff --git a/app/Services/Wallpaper/ProvisioningWallpaperResolver.php b/app/Services/Wallpaper/ProvisioningWallpaperResolver.php
+new file mode 100644
+index 0000000..e643049
+--- /dev/null
++++ b/app/Services/Wallpaper/ProvisioningWallpaperResolver.php
+@@ -0,0 +1,166 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++use App\Models\Devices;
++use App\Models\ProvisioningTemplate;
++use Illuminate\Support\Facades\DB;
++
++class ProvisioningWallpaperResolver
++{
++    public function resolve(
++        Devices $device,
++        ProvisioningTemplate $template,
++        array $settings
++    ): array {
++        $vendor = strtolower((string) $template->vendor);
++
++        if (!in_array($vendor, ['yealink', 'clearlyip'], true)) {
++            return $settings;
++        }
++
++        if ($vendor !== strtolower((string) $device->device_vendor)) {
++            return $settings;
++        }
++
++        // FSPBX_WALLPAPER_INHERITANCE_V1
++        $effective = app(
++            WallpaperDefaultService::class
++        )->resolve(
++            (string) $device->device_uuid,
++            (string) $device->domain_uuid
++        );
++
++        $library = $effective['library'];
++
++        if (!$library) {
++            return $settings;
++        }
++        // FSPBX_WALLPAPER_INHERITANCE_V1_END
++
++        $inventory = new InventoryService(
++            config('phone-display-profiles', [])
++        );
++
++        $modelOverride = DB::table('wallpaper_device_assignments')
++            ->where('device_uuid', $device->device_uuid)
++            ->where('domain_uuid', $device->domain_uuid)
++            ->value('model_override');
++
++        $phone = $inventory->identify([
++            'model_override' => $modelOverride,
++            'device_vendor' => $device->device_vendor,
++            'device_model' => $device->device_model,
++            'device_provisioned_agent' =>
++                $device->device_provisioned_agent,
++            'template_name' => $template->name,
++        ]);
++
++        if ($phone['status'] !== 'identified') {
++            return $settings;
++        }
++
++        [$width, $height] = $phone['resolution'];
++
++        $variant = $library->variants()
++            ->where('width', $width)
++            ->where('height', $height)
++            ->first();
++
++        $path = $variant?->activePath();
++
++        if (!$path) {
++            return $settings;
++        }
++
++        if (!preg_match(
++            '~^wallpapers/[a-zA-Z0-9/_-]+\.png$~D',
++            $path
++        )) {
++            return $settings;
++        }
++
++        if (!is_readable(public_path($path))) {
++            return $settings;
++        }
++
++        // FSPBX_CLEARLYIP_IMAGE_COMPATIBILITY_V1
++        if ($vendor === 'clearlyip') {
++            $compatible = app(
++                ClearlyIpImageService::class
++            )->prepare(
++                public_path($path),
++                $width,
++                $height
++            );
++
++            $path = substr(
++                $compatible,
++                strlen(rtrim(public_path(), '/')) + 1
++            );
++        }
++        // FSPBX_CLEARLYIP_IMAGE_COMPATIBILITY_V1_END
++
++        $service = new WallpaperService(
++            new ImageService(),
++            public_path()
++        );
++
++        $url = $service->publicUrl(
++            $path,
++            config('app.url')
++        );
++
++        if (!filter_var($url, FILTER_VALIDATE_URL)
++            || !in_array(
++                parse_url($url, PHP_URL_SCHEME),
++                ['http', 'https'],
++                true
++            )
++        ) {
++            return $settings;
++        }
++
++        $filename = basename($path);
++
++        if ($vendor === 'yealink') {
++
++            $key = match (
++                strtolower((string) $template->name)
++            ) {
++                't3', 't4', 't4w', 't5',
++                'yealink_t5_corrected'
++                    => 'yealink_t46u_wallpaper',
++
++                't7', 't7w'
++                    => 'yealink_t7_wallpaper',
++
++                't8', 't8w'
++                    => 'yealink_t8_wallpaper',
++
++                default => null,
++            };
++
++            if ($key !== null) {
++                $settings[$key] = $url;
++                $settings[$key . '_filename'] = $filename;
++            }
++        }
++
++        if ($vendor === 'clearlyip') {
++            if (preg_match(
++                '/cip-(230|250|270|280|290)/i',
++                (string) $template->name,
++                $matches
++            )) {
++                $key = 'clearlyip_' .
++                    $matches[1] .
++                    '_background_url';
++
++                $settings[$key] = $url;
++            }
++        }
++
++        return $settings;
++    }
++}
+diff --git a/app/Services/Wallpaper/WallpaperDefaultService.php b/app/Services/Wallpaper/WallpaperDefaultService.php
+new file mode 100644
+index 0000000..8410a0f
+--- /dev/null
++++ b/app/Services/Wallpaper/WallpaperDefaultService.php
+@@ -0,0 +1,213 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++use App\Models\Wallpaper\WallpaperLibrary;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Str;
++use InvalidArgumentException;
++
++class WallpaperDefaultService
++{
++    private function scopeKey(?string $domainUuid): string
++    {
++        if ($domainUuid === null) {
++            return 'global';
++        }
++
++        if (!Str::isUuid($domainUuid)) {
++            throw new InvalidArgumentException(
++                'Invalid wallpaper domain.'
++            );
++        }
++
++        return 'domain:' . strtolower($domainUuid);
++    }
++
++    public function getDefault(?string $domainUuid): array
++    {
++        $row = DB::table('wallpaper_defaults')
++            ->where(
++                'scope_key',
++                $this->scopeKey($domainUuid)
++            )
++            ->first();
++
++        return [
++            'mode' => $row?->mode
++                ?? ($domainUuid === null
++                    ? 'unmanaged'
++                    : 'inherit'),
++
++            'library_uuid' => $row?->library_uuid,
++        ];
++    }
++
++    public function setDefault(
++        ?string $domainUuid,
++        string $mode,
++        ?string $libraryUuid = null
++    ): array {
++        $allowed = $domainUuid === null
++            ? ['library', 'unmanaged']
++            : ['inherit', 'library', 'unmanaged'];
++
++        if (!in_array($mode, $allowed, true)) {
++            throw new InvalidArgumentException(
++                'Invalid default wallpaper mode.'
++            );
++        }
++
++        $key = $this->scopeKey($domainUuid);
++
++        return DB::transaction(function () use (
++            $domainUuid,
++            $mode,
++            $libraryUuid,
++            $key
++        ) {
++            if ($mode === 'library') {
++                if (!Str::isUuid((string) $libraryUuid)) {
++                    throw new InvalidArgumentException(
++                        'Select a wallpaper library.'
++                    );
++                }
++
++                $query = WallpaperLibrary::query()
++                    ->whereKey($libraryUuid);
++
++                if ($domainUuid === null) {
++                    $query->whereNull('domain_uuid');
++                } else {
++                    $query->where(
++                        'domain_uuid',
++                        $domainUuid
++                    );
++                }
++
++                $library = $query
++                    ->lockForUpdate()
++                    ->firstOrFail();
++
++                if (!$library->master_path) {
++                    throw new InvalidArgumentException(
++                        'The library requires a master image.'
++                    );
++                }
++            } else {
++                $libraryUuid = null;
++            }
++
++            DB::table('wallpaper_defaults')->upsert(
++                [[
++                    'scope_key' => $key,
++                    'domain_uuid' => $domainUuid,
++                    'library_uuid' => $libraryUuid,
++                    'mode' => $mode,
++                    'created_at' => now(),
++                    'updated_at' => now(),
++                ]],
++                ['scope_key'],
++                [
++                    'domain_uuid',
++                    'library_uuid',
++                    'mode',
++                    'updated_at',
++                ]
++            );
++
++            return $this->getDefault($domainUuid);
++        });
++    }
++
++    private function result(
++        string $source,
++        ?WallpaperLibrary $library = null
++    ): array {
++        return [
++            'source' => $source,
++            'library_uuid' => $library?->library_uuid,
++            'library' => $library,
++        ];
++    }
++
++    public function resolve(
++        string $deviceUuid,
++        string $domainUuid
++    ): array {
++        $assignment = DB::table(
++            'wallpaper_device_assignments'
++        )
++            ->where('device_uuid', $deviceUuid)
++            ->where('domain_uuid', $domainUuid)
++            ->first();
++
++        $mode = $assignment?->mode ?? 'inherit';
++
++        if ($mode === 'unmanaged') {
++            return $this->result('device_unmanaged');
++        }
++
++        if ($mode === 'library') {
++            $library = WallpaperLibrary::query()
++                ->whereKey($assignment->library_uuid)
++                ->where(function ($query) use ($domainUuid) {
++                    $query->whereNull('domain_uuid')
++                        ->orWhere('domain_uuid', $domainUuid);
++                })
++                ->first();
++
++            return $this->result(
++                $library ? 'device' : 'missing',
++                $library
++            );
++        }
++
++        if ($mode !== 'inherit') {
++            return $this->result('missing');
++        }
++
++        return $this->resolveInherited($domainUuid);
++    }
++
++    public function resolveInherited(string $domainUuid): array
++    {
++        $customer = $this->getDefault($domainUuid);
++
++        if ($customer['mode'] === 'unmanaged') {
++            return $this->result('customer_unmanaged');
++        }
++
++        if ($customer['mode'] === 'library') {
++            $library = WallpaperLibrary::query()
++                ->whereKey($customer['library_uuid'])
++                ->where('domain_uuid', $domainUuid)
++                ->first();
++
++            return $this->result(
++                $library ? 'customer' : 'missing',
++                $library
++            );
++        }
++
++        if ($customer['mode'] !== 'inherit') {
++            return $this->result('missing');
++        }
++
++        $global = $this->getDefault(null);
++
++        if ($global['mode'] === 'library') {
++            $library = WallpaperLibrary::query()
++                ->whereKey($global['library_uuid'])
++                ->whereNull('domain_uuid')
++                ->first();
++
++            return $this->result(
++                $library ? 'global' : 'missing',
++                $library
++            );
++        }
++
++        return $this->result('unmanaged');
++    }
++}
+diff --git a/app/Services/Wallpaper/WallpaperService.php b/app/Services/Wallpaper/WallpaperService.php
+new file mode 100644
+index 0000000..86f3b01
+--- /dev/null
++++ b/app/Services/Wallpaper/WallpaperService.php
+@@ -0,0 +1,393 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++use App\Models\Wallpaper\WallpaperLibrary;
++use App\Models\Wallpaper\WallpaperVariant;
++use Illuminate\Support\Facades\DB;
++use RuntimeException;
++
++class WallpaperService
++{
++    public function __construct(
++        private ImageService $images,
++        private string $publicRoot
++    ) {}
++
++    private function directory(
++        WallpaperLibrary $library,
++        string $type
++    ): string {
++        $scope = $library->domain_uuid
++            ? 'domains/' . $library->domain_uuid
++            : 'global';
++
++        return rtrim($this->publicRoot, '/') .
++            '/wallpapers/' . $scope .
++            '/' . $library->library_uuid .
++            '/' . $type;
++    }
++
++    private function relativePath(string $path): string
++    {
++        $prefix = rtrim($this->publicRoot, '/') . '/';
++
++        if (!str_starts_with($path, $prefix)) {
++            throw new RuntimeException(
++                'Invalid wallpaper path.'
++            );
++        }
++
++        return substr($path, strlen($prefix));
++    }
++
++    private function fullPath(string $path): string
++    {
++        if (!preg_match(
++            '~^wallpapers/[a-zA-Z0-9/_-]+\.png$~D',
++            $path
++        )) {
++            throw new RuntimeException(
++                'Invalid stored wallpaper path.'
++            );
++        }
++
++        return rtrim($this->publicRoot, '/') .
++            '/' . $path;
++    }
++
++    private function validateSize(
++        int $width,
++        int $height
++    ): void {
++        if ($width < 1 || $height < 1 ||
++            $width > 4096 || $height > 4096) {
++            throw new RuntimeException(
++                'Invalid wallpaper dimensions.'
++            );
++        }
++    }
++
++    private function lockLibrary(
++        WallpaperLibrary $library
++    ): WallpaperLibrary {
++        return WallpaperLibrary::query()
++            ->whereKey($library->library_uuid)
++            ->lockForUpdate()
++            ->firstOrFail();
++    }
++
++    private function variant(
++        WallpaperLibrary $library,
++        int $width,
++        int $height
++    ): WallpaperVariant {
++        return WallpaperVariant::firstOrCreate([
++            'library_uuid' => $library->library_uuid,
++            'width' => $width,
++            'height' => $height,
++        ]);
++    }
++
++    public function setMaster(
++        WallpaperLibrary $library,
++        string $source
++    ): WallpaperLibrary {
++        return DB::transaction(function () use (
++            $library,
++            $source
++        ) {
++            $library = $this->lockLibrary($library);
++
++            $path = $this->images->import(
++                $source,
++                $this->directory($library, 'original')
++            );
++
++            $info = getimagesize($path);
++
++            $library->update([
++                'master_path' =>
++                    $this->relativePath($path),
++                'master_hash' =>
++                    hash_file('sha256', $path),
++                'master_width' => $info[0],
++                'master_height' => $info[1],
++            ]);
++
++            return $library->fresh();
++        });
++    }
++
++    private function generate(
++        WallpaperLibrary $library,
++        WallpaperVariant $variant,
++        bool $force = false
++    ): WallpaperVariant {
++        if (!$library->master_path ||
++            !$library->master_hash) {
++            throw new RuntimeException(
++                'No master wallpaper has been uploaded.'
++            );
++        }
++
++        $source = $this->fullPath(
++            $library->master_path
++        );
++
++        if (!is_file($source)) {
++            throw new RuntimeException(
++                'Master wallpaper file is missing.'
++            );
++        }
++
++        $hash = hash(
++            'sha256',
++            $library->master_hash . ':' .
++            $library->resize_mode . ':' .
++            $variant->width . ':' .
++            $variant->height
++        );
++
++        if (!$force &&
++            $variant->generated_path &&
++            $variant->generated_source_hash === $hash &&
++            is_file($this->fullPath(
++                $variant->generated_path
++            ))) {
++            return $variant;
++        }
++
++        $path = $this->images->resize(
++            $source,
++            $this->directory($library, 'generated'),
++            $variant->width,
++            $variant->height,
++            $library->resize_mode
++        );
++
++        $variant->update([
++            'generated_path' =>
++                $this->relativePath($path),
++            'generated_source_hash' => $hash,
++        ]);
++
++        return $variant->fresh();
++    }
++
++    public function ensureSize(
++        WallpaperLibrary $library,
++        int $width,
++        int $height,
++        bool $force = false
++    ): WallpaperVariant {
++        $this->validateSize($width, $height);
++
++        return DB::transaction(function () use (
++            $library,
++            $width,
++            $height,
++            $force
++        ) {
++            $library = $this->lockLibrary($library);
++
++            $variant = $this->variant(
++                $library, $width, $height
++            );
++
++            if ($variant->custom_enabled) {
++                if (!$variant->custom_path ||
++                    !is_file($this->fullPath(
++                        $variant->custom_path
++                    ))) {
++                    throw new RuntimeException(
++                        'Protected custom image is missing.'
++                    );
++                }
++
++                return $variant;
++            }
++
++            return $this->generate(
++                $library,
++                $variant,
++                $force
++            );
++        });
++    }
++
++    public function setCustom(
++        WallpaperLibrary $library,
++        int $width,
++        int $height,
++        string $source
++    ): WallpaperVariant {
++        $this->validateSize($width, $height);
++
++        return DB::transaction(function () use (
++            $library,
++            $width,
++            $height,
++            $source
++        ) {
++            $library = $this->lockLibrary($library);
++
++            $info = @getimagesize($source);
++
++            if (!$info ||
++                $info[0] !== $width ||
++                $info[1] !== $height) {
++                throw new RuntimeException(
++                    "Custom image must be {$width}x{$height}."
++                );
++            }
++
++            $variant = $this->variant(
++                $library, $width, $height
++            );
++
++            $path = $this->images->import(
++                $source,
++                $this->directory($library, 'custom')
++            );
++
++            $variant->update([
++                'custom_path' =>
++                    $this->relativePath($path),
++                'custom_enabled' => true,
++            ]);
++
++            return $variant->fresh();
++        });
++    }
++
++    public function revert(
++        WallpaperLibrary $library,
++        int $width,
++        int $height
++    ): WallpaperVariant {
++        $this->validateSize($width, $height);
++
++        return DB::transaction(function () use (
++            $library,
++            $width,
++            $height
++        ) {
++            $library = $this->lockLibrary($library);
++
++            $variant = $this->variant(
++                $library, $width, $height
++            );
++
++            $variant = $this->generate(
++                $library,
++                $variant,
++                true
++            );
++
++            $variant->update([
++                'custom_enabled' => false,
++            ]);
++
++            return $variant->fresh();
++        });
++    }
++
++    public function restoreCustom(
++        WallpaperLibrary $library,
++        int $width,
++        int $height
++    ): WallpaperVariant {
++        $this->validateSize($width, $height);
++
++        return DB::transaction(function () use (
++            $library,
++            $width,
++            $height
++        ) {
++            $library = $this->lockLibrary($library);
++
++            $variant = $this->variant(
++                $library, $width, $height
++            );
++
++            if (!$variant->custom_path ||
++                !is_file($this->fullPath(
++                    $variant->custom_path
++                ))) {
++                throw new RuntimeException(
++                    'No previous custom image is available.'
++                );
++            }
++
++            $variant->update([
++                'custom_enabled' => true,
++            ]);
++
++            return $variant->fresh();
++        });
++    }
++
++    public function deleteSize(
++        WallpaperLibrary $library,
++        int $width,
++        int $height
++    ): bool {
++        $this->validateSize($width, $height);
++
++        return DB::transaction(function () use (
++            $library, $width, $height
++        ) {
++            $library = $this->lockLibrary($library);
++
++            $variant = $library->variants()
++                ->where('width', $width)
++                ->where('height', $height)
++                ->first();
++
++            if (!$variant) {
++                return false;
++            }
++
++            // Preserve versioned files and existing public URLs.
++            return (bool) $variant->delete();
++        });
++    }
++
++    public function generateRequired(
++        WallpaperLibrary $library,
++        array $inventory,
++        bool $force = false
++    ): array {
++        $results = [];
++
++        foreach (
++            $inventory['resolutions'] ?? []
++            as $key => $size
++        ) {
++            $variant = $this->ensureSize(
++                $library,
++                (int) $size['width'],
++                (int) $size['height'],
++                $force
++            );
++
++            $results[$key] = [
++                'source' => $variant->imageSource(),
++                'path' => $variant->activePath(),
++                'quantity' => $size['quantity'] ?? 0,
++            ];
++        }
++
++        return $results;
++    }
++
++    public function publicUrl(
++        string $path,
++        string $baseUrl
++    ): string {
++        $this->fullPath($path);
++
++        return rtrim($baseUrl, '/') . '/' . $path;
++    }
++}
+diff --git a/app/Services/Wallpaper/WallpaperUsageService.php b/app/Services/Wallpaper/WallpaperUsageService.php
+new file mode 100644
+index 0000000..afc5d35
+--- /dev/null
++++ b/app/Services/Wallpaper/WallpaperUsageService.php
+@@ -0,0 +1,131 @@
++<?php
++
++namespace App\Services\Wallpaper;
++
++use App\Models\Wallpaper\WallpaperLibrary;
++use Illuminate\Support\Facades\DB;
++
++class WallpaperUsageService
++{
++    public function summarize(WallpaperLibrary $library): array
++    {
++        $result = [
++            'assigned' => 0,
++            'global' => 0,
++            'customer' => 0,
++            'device' => 0,
++            'unknown' => 0,
++            'no_display' => 0,
++            'resolutions' => [],
++        ];
++
++        $query = DB::table('v_devices as d')
++            ->leftJoin(
++                'provisioning_templates as p',
++                'd.device_template_uuid',
++                '=',
++                'p.template_uuid'
++            )
++            ->leftJoin('wallpaper_device_assignments as a', function ($join) {
++                $join->on('a.device_uuid', '=', 'd.device_uuid')
++                    ->on('a.domain_uuid', '=', 'd.domain_uuid');
++            })
++            ->select(
++                'd.device_uuid',
++                'd.domain_uuid',
++                'd.device_vendor',
++                'd.device_model',
++                'a.model_override',
++                'd.device_provisioned_agent',
++                'p.name as template_name'
++            )
++            ->whereNotNull('d.domain_uuid');
++
++        if ($library->domain_uuid !== null) {
++            $query->where(
++                'd.domain_uuid',
++                $library->domain_uuid
++            );
++        }
++
++        $scanner = new InventoryService(
++            config('phone-display-profiles', [])
++        );
++
++        $defaults = app(WallpaperDefaultService::class);
++
++        foreach (
++            $query->orderBy('d.device_uuid')->cursor()
++            as $device
++        ) {
++            $effective = $defaults->resolve(
++                (string) $device->device_uuid,
++                (string) $device->domain_uuid
++            );
++
++            if (
++                $effective['library_uuid'] !==
++                $library->library_uuid
++            ) {
++                continue;
++            }
++
++            $info = $scanner->identify((array) $device);
++
++            if ($info['status'] === 'unknown') {
++                $result['unknown']++;
++                continue;
++            }
++
++            if ($info['status'] === 'no_display') {
++                $result['no_display']++;
++                continue;
++            }
++
++            if ($info['status'] !== 'identified') {
++                continue;
++            }
++
++            $result['assigned']++;
++
++            $source = $effective['source'];
++
++            if (in_array(
++                $source,
++                ['global', 'customer', 'device'],
++                true
++            )) {
++                $result[$source]++;
++            }
++
++            [$width, $height] = $info['resolution'];
++
++            $key = "{$width}x{$height}";
++
++            if (!isset($result['resolutions'][$key])) {
++                $result['resolutions'][$key] = [
++                    'width' => $width,
++                    'height' => $height,
++                    'quantity' => 0,
++                    'global' => 0,
++                    'customer' => 0,
++                    'device' => 0,
++                ];
++            }
++
++            $result['resolutions'][$key]['quantity']++;
++
++            if (in_array(
++                $source,
++                ['global', 'customer', 'device'],
++                true
++            )) {
++                $result['resolutions'][$key][$source]++;
++            }
++        }
++
++        ksort($result['resolutions']);
++
++        return $result;
++    }
++}
+diff --git a/config/phone-display-profiles.php b/config/phone-display-profiles.php
+new file mode 100644
+index 0000000..d2a73fc
+--- /dev/null
++++ b/config/phone-display-profiles.php
+@@ -0,0 +1,25 @@
++<?php
++
++return [
++    'clearlyip' => [
++        'CIP-230V2' => [320, 240],
++        'CIP-250V2' => [320, 240],
++        'CIP-270V2' => [480, 272],
++    ],
++
++    'yealink' => [
++        'T73U' => [320, 240],
++        'T73W' => [320, 240],
++        'T74U' => [480, 272],
++        'T74W' => [480, 272],
++        'T58W' => [1024, 600],
++    ],
++
++    'polycom' => [
++        'VVX411' => [320, 240],
++    ],
++
++    'grandstream' => [
++        'HT801V2' => null,
++    ],
++];
+diff --git a/database/migrations/2026_12_10_100001_create_wallpaper_manager_tables.php b/database/migrations/2026_12_10_100001_create_wallpaper_manager_tables.php
+new file mode 100644
+index 0000000..8e66628
+--- /dev/null
++++ b/database/migrations/2026_12_10_100001_create_wallpaper_manager_tables.php
+@@ -0,0 +1,114 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::create('wallpaper_libraries', function (Blueprint $table) {
++            $table->uuid('library_uuid')->primary();
++
++            $table->uuid('domain_uuid')
++                ->nullable()
++                ->index();
++
++            $table->string('name', 150);
++            $table->text('description')->nullable();
++
++            $table->string('master_path', 512)
++                ->nullable();
++
++            $table->string('master_hash', 64)
++                ->nullable();
++
++            $table->unsignedInteger('master_width')
++                ->nullable();
++
++            $table->unsignedInteger('master_height')
++                ->nullable();
++
++            $table->string('resize_mode', 20)
++                ->default('fit');
++
++            $table->boolean('enabled')
++                ->default(false);
++
++            $table->timestamps();
++        });
++
++        Schema::create('wallpaper_variants', function (Blueprint $table) {
++            $table->uuid('variant_uuid')->primary();
++
++            $table->uuid('library_uuid');
++
++            $table->unsignedInteger('width');
++            $table->unsignedInteger('height');
++
++            $table->string('generated_path', 512)
++                ->nullable();
++
++            $table->string('generated_source_hash', 64)
++                ->nullable();
++
++            $table->string('custom_path', 512)
++                ->nullable();
++
++            $table->boolean('custom_enabled')
++                ->default(false);
++
++            $table->timestamps();
++
++            $table->unique([
++                'library_uuid',
++                'width',
++                'height'
++            ]);
++
++            $table->foreign('library_uuid')
++                ->references('library_uuid')
++                ->on('wallpaper_libraries')
++                ->cascadeOnDelete();
++        });
++
++        Schema::create('wallpaper_display_profiles', function (Blueprint $table) {
++            $table->uuid('profile_uuid')->primary();
++
++            $table->string('vendor', 80);
++            $table->string('model', 100);
++
++            $table->unsignedInteger('width')
++                ->nullable();
++
++            $table->unsignedInteger('height')
++                ->nullable();
++
++            $table->boolean('wallpaper_supported')
++                ->default(true);
++
++            $table->string('image_format', 20)
++                ->default('png');
++
++            $table->unsignedInteger('max_file_size')
++                ->nullable();
++
++            $table->boolean('enabled')
++                ->default(true);
++
++            $table->text('notes')->nullable();
++
++            $table->timestamps();
++
++            $table->unique(['vendor', 'model']);
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::dropIfExists('wallpaper_variants');
++        Schema::dropIfExists('wallpaper_display_profiles');
++        Schema::dropIfExists('wallpaper_libraries');
++    }
++};
+diff --git a/database/migrations/2026_12_10_100002_create_wallpaper_device_assignments.php b/database/migrations/2026_12_10_100002_create_wallpaper_device_assignments.php
+new file mode 100644
+index 0000000..58a7ffa
+--- /dev/null
++++ b/database/migrations/2026_12_10_100002_create_wallpaper_device_assignments.php
+@@ -0,0 +1,37 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::create(
++            'wallpaper_device_assignments',
++            function (Blueprint $table) {
++                $table->uuid('device_uuid')->primary();
++                $table->uuid('domain_uuid')->index();
++                $table->uuid('library_uuid')->nullable()->index();
++
++                $table->string('mode', 20)
++                    ->default('inherit');
++
++                $table->timestamps();
++
++                $table->foreign('library_uuid')
++                    ->references('library_uuid')
++                    ->on('wallpaper_libraries')
++                    ->restrictOnDelete();
++            }
++        );
++    }
++
++    public function down(): void
++    {
++        Schema::dropIfExists(
++            'wallpaper_device_assignments'
++        );
++    }
++};
+diff --git a/database/migrations/2026_12_10_100003_create_wallpaper_defaults.php b/database/migrations/2026_12_10_100003_create_wallpaper_defaults.php
+new file mode 100644
+index 0000000..e77d3bc
+--- /dev/null
++++ b/database/migrations/2026_12_10_100003_create_wallpaper_defaults.php
+@@ -0,0 +1,41 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::create(
++            'wallpaper_defaults',
++            function (Blueprint $table) {
++                $table->string('scope_key', 64)->primary();
++
++                $table->uuid('domain_uuid')
++                    ->nullable()
++                    ->unique();
++
++                $table->uuid('library_uuid')
++                    ->nullable()
++                    ->index();
++
++                $table->string('mode', 20)
++                    ->default('inherit');
++
++                $table->timestamps();
++
++                $table->foreign('library_uuid')
++                    ->references('library_uuid')
++                    ->on('wallpaper_libraries')
++                    ->restrictOnDelete();
++            }
++        );
++    }
++
++    public function down(): void
++    {
++        Schema::dropIfExists('wallpaper_defaults');
++    }
++};
+diff --git a/database/migrations/2026_12_11_100001_add_wallpaper_model_override.php b/database/migrations/2026_12_11_100001_add_wallpaper_model_override.php
+new file mode 100644
+index 0000000..232f54d
+--- /dev/null
++++ b/database/migrations/2026_12_11_100001_add_wallpaper_model_override.php
+@@ -0,0 +1,22 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::table('wallpaper_device_assignments', function (Blueprint $table) {
++            $table->string('model_override')->nullable();
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::table('wallpaper_device_assignments', function (Blueprint $table) {
++            $table->dropColumn('model_override');
++        });
++    }
++};
+diff --git a/resources/js/Pages/WallpaperManager.vue b/resources/js/Pages/WallpaperManager.vue
+new file mode 100644
+index 0000000..899bdbe
+--- /dev/null
++++ b/resources/js/Pages/WallpaperManager.vue
+@@ -0,0 +1,850 @@
++<script setup>
++import MainLayout from '../Layouts/MainLayout.vue'
++import { Head, router, useForm } from '@inertiajs/vue3'
++import { ref, computed, watch } from 'vue'
++
++const props = defineProps({
++    scope: String,
++    domainName: String,
++    libraries: Array,
++    library: Object,
++    inventory: Object,
++    usage: Object,
++    sizes: Array,
++    masterUrl: String,
++    indexUrl: String,
++    actionUrl: String,
++    status: String,
++    defaultSettings: Object,
++    globalDefault: Object,
++})
++
++const activeTab = ref('library')
++
++const defaultMode = ref(
++    props.defaultSettings?.mode ||
++    (props.scope === 'global' ? 'unmanaged' : 'inherit')
++)
++
++const defaultLibraryUuid = ref(
++    props.defaultSettings?.library_uuid || ''
++)
++
++watch(
++    () => [props.scope, props.defaultSettings],
++    () => {
++        defaultMode.value =
++            props.defaultSettings?.mode ||
++            (props.scope === 'global' ? 'unmanaged' : 'inherit')
++
++        defaultLibraryUuid.value =
++            props.defaultSettings?.library_uuid || ''
++    }
++)
++
++const defaultLibrary = computed(() =>
++    props.libraries?.find(
++        item => item.library_uuid === defaultLibraryUuid.value
++    )
++)
++
++function saveDefault() {
++    action('set_default', {
++        default_mode: defaultMode.value,
++        default_library_uuid:
++            defaultMode.value === 'library'
++                ? defaultLibraryUuid.value
++                : null,
++    })
++}
++
++const busy = ref(false)
++const copied = ref('')
++const selectedLibrary = ref(
++    props.library?.library_uuid || ''
++)
++
++const newLibrary = useForm({
++    scope: props.scope,
++    action: 'create',
++    name: '',
++})
++
++const masterForm = useForm({
++    scope: props.scope,
++    action: 'master',
++    library: props.library?.library_uuid,
++    image: null,
++})
++
++const customSize = ref({
++    width: 320,
++    height: 240,
++})
++
++const mode = ref(
++    props.library?.resize_mode || 'fit'
++)
++
++// FSPBX_WALLPAPER_FORM_SYNC
++watch(
++    () => [
++        props.scope,
++        props.library?.library_uuid,
++        props.library?.resize_mode
++    ],
++    () => {
++        selectedLibrary.value =
++            props.library?.library_uuid || ''
++
++        newLibrary.scope = props.scope
++        masterForm.scope = props.scope
++        masterForm.library =
++            props.library?.library_uuid || null
++
++        masterForm.image = null
++        mode.value =
++            props.library?.resize_mode || 'fit'
++    }
++)
++
++const requiredSizes = computed(() =>
++    Object.keys(
++        props.inventory?.resolutions || {}
++    ).length
++)
++
++function navigate(scope, library = null) {
++    const query = {
++        scope,
++        native: 1,
++    }
++
++    if (library) {
++        query.library = library
++    }
++
++    router.get(props.indexUrl, query)
++}
++
++function createLibrary() {
++    newLibrary.post(props.actionUrl, {
++        preserveScroll: true,
++        onSuccess: () => newLibrary.reset('name'),
++    })
++}
++
++function uploadMaster() {
++    masterForm.post(props.actionUrl, {
++        forceFormData: true,
++        preserveScroll: true,
++        onSuccess: () => masterForm.reset('image'),
++    })
++}
++
++function action(name, extra = {}) {
++    router.post(props.actionUrl, {
++        scope: props.scope,
++        library: props.library?.library_uuid,
++        action: name,
++        ...extra,
++    }, {
++        preserveScroll: true,
++        onStart: () => busy.value = true,
++        onFinish: () => busy.value = false,
++    })
++}
++
++function deleteResolution(size) {
++    if (size.assigned_quantity > 0) {
++        window.alert(
++            'This resolution is assigned to configured phones.'
++        )
++        return
++    }
++
++    if (!window.confirm(
++        `Delete unused ${size.width} x ${size.height} resolution?`
++    )) return
++
++    action('delete_size', {
++        width: size.width,
++        height: size.height,
++    })
++}
++
++function uploadCustom(size, event) {
++    const file = event.target.files?.[0]
++
++    if (!file) return
++
++    action('custom', {
++        width: size.width,
++        height: size.height,
++        image: file,
++    })
++
++    event.target.value = ''
++}
++
++async function copyUrl(url) {
++    try {
++        await navigator.clipboard.writeText(url)
++        copied.value = url
++
++        setTimeout(() => {
++            copied.value = ''
++        }, 1500)
++    } catch {
++        window.prompt('Copy image URL:', url)
++    }
++}
++</script>
++
++<template>
++    <Head title="Wallpaper Manager" />
++
++    <MainLayout />
++
++    <div class="m-4 space-y-4">
++
++        <div class="flex flex-wrap items-center justify-between gap-3">
++            <div>
++                <h1 class="text-2xl font-semibold text-gray-900">
++                    Wallpaper Manager
++                </h1>
++                <p class="text-sm text-gray-500">
++                    {{ domainName }}
++                </p>
++            </div>
++
++            <div class="flex gap-2">
++                <button
++                    class="wm-button"
++                    :class="scope === 'domain' ? 'wm-primary' : ''"
++                    @click="navigate('domain')">
++                    Customer Wallpapers
++                </button>
++
++                <button
++                    class="wm-button"
++                    :class="scope === 'global' ? 'wm-primary' : ''"
++                    @click="navigate('global')">
++                    Global Wallpapers
++                </button>
++            </div>
++        </div>
++
++        <div v-if="status"
++             class="rounded-md bg-green-50 p-4 text-sm text-green-800">
++            {{ status }}
++        </div>
++
++        <div v-if="Object.keys($page.props.errors || {}).length"
++             class="rounded-md bg-red-50 p-4 text-sm text-red-800">
++            <div v-for="(error, key) in $page.props.errors"
++                 :key="key">
++                {{ error }}
++            </div>
++        </div>
++
++        <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
++
++            <div class="wm-panel">
++                <p class="text-sm text-gray-500">Configured Devices</p>
++                <p class="text-3xl font-semibold">
++                    {{ inventory.total }}
++                </p>
++            </div>
++
++            <div class="wm-panel">
++                <p class="text-sm text-gray-500">Identified Phones</p>
++                <p class="text-3xl font-semibold text-green-700">
++                    {{ inventory.identified }}
++                </p>
++            </div>
++
++            <div class="wm-panel">
++                <p class="text-sm text-gray-500">Required Resolutions</p>
++                <p class="text-3xl font-semibold">
++                    {{ requiredSizes }}
++                </p>
++            </div>
++
++            <div class="wm-panel">
++                <p class="text-sm text-gray-500">Unknown Devices</p>
++                <p class="text-3xl font-semibold text-amber-600">
++                    {{ inventory.unknown }}
++                </p>
++            </div>
++
++        </div>
++
++        <div class="border-b border-gray-200">
++            <div class="flex flex-wrap gap-4">
++                <button
++                    v-for="tab in [
++                        ['library', 'Wallpaper Library'],
++                        ['resolutions', 'Resolution Manager'],
++                        ['inventory', 'Phone Inventory'],
++                        ['defaults', 'Default Settings']
++                    ]"
++                    :key="tab[0]"
++                    class="border-b-2 px-3 py-3 text-sm font-medium"
++                    :class="activeTab === tab[0]
++                        ? 'border-indigo-600 text-indigo-600'
++                        : 'border-transparent text-gray-500'"
++                    @click="activeTab = tab[0]">
++                    {{ tab[1] }}
++                </button>
++            </div>
++        </div>
++
++        <section class="wm-panel">
++
++            <div class="flex flex-wrap items-center gap-3">
++                <select v-model="selectedLibrary"
++                        class="wm-input"
++                        @change="navigate(scope, selectedLibrary)">
++                    <option disabled value="">
++                        Select wallpaper library
++                    </option>
++
++                    <option
++                        v-for="item in libraries"
++                        :key="item.library_uuid"
++                        :value="item.library_uuid">
++                        {{ item.name }}
++                    </option>
++                </select>
++
++                <form class="flex flex-wrap gap-2"
++                      @submit.prevent="createLibrary">
++
++                    <input
++                        v-model="newLibrary.name"
++                        required
++                        maxlength="150"
++                        placeholder="New library name"
++                        class="wm-input">
++
++                    <button
++                        class="wm-button wm-primary"
++                        :disabled="newLibrary.processing">
++                        Create Library
++                    </button>
++                </form>
++            </div>
++
++        </section>
++
++        <!-- FSPBX_WALLPAPER_USAGE_V1 -->
++        <section v-if="library && usage && (
++                     activeTab === 'library' ||
++                     activeTab === 'resolutions'
++                 )"
++                 class="wm-panel space-y-3">
++
++            <h2 class="text-lg font-semibold">
++                Wallpaper Usage — {{ library.name }}
++            </h2>
++
++            <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
++
++                <div>
++                    <p class="text-sm text-gray-500">
++                        Assigned Phones
++                    </p>
++                    <p class="text-2xl font-semibold text-green-700">
++                        {{ usage.assigned }}
++                    </p>
++                </div>
++
++                <div>
++                    <p class="text-sm text-gray-500">
++                        Global Inheritance
++                    </p>
++                    <p class="text-2xl font-semibold">
++                        {{ usage.global }}
++                    </p>
++                </div>
++
++                <div>
++                    <p class="text-sm text-gray-500">
++                        Customer Inheritance
++                    </p>
++                    <p class="text-2xl font-semibold">
++                        {{ usage.customer }}
++                    </p>
++                </div>
++
++                <div>
++                    <p class="text-sm text-gray-500">
++                        Individual Assignments
++                    </p>
++                    <p class="text-2xl font-semibold">
++                        {{ usage.device }}
++                    </p>
++                </div>
++
++            </div>
++
++            <p v-if="usage.unknown"
++               class="text-sm text-amber-700">
++                {{ usage.unknown }} additional assigned devices
++                require model identification.
++            </p>
++
++            <p v-if="usage.no_display"
++               class="text-sm text-gray-500">
++                {{ usage.no_display }} assigned devices
++                have no supported display.
++            </p>
++
++            <p class="text-xs text-gray-500">
++                Counts reflect configured assignments,
++                including offline phones, not confirmed
++                wallpaper downloads.
++            </p>
++
++        </section>
++        <!-- FSPBX_WALLPAPER_USAGE_V1_END -->
++
++        <section v-if="activeTab === 'library' && library"
++                 class="wm-panel space-y-4">
++
++            <h2 class="text-lg font-semibold">
++                Master Image — {{ library.name }}
++            </h2>
++
++            <div class="grid gap-5 lg:grid-cols-2">
++
++                <div>
++                    <img
++                        v-if="masterUrl"
++                        :src="masterUrl"
++                        alt="Master wallpaper"
++                        class="wm-preview">
++
++                    <div v-else
++                         class="rounded-lg bg-gray-100 p-12 text-center text-gray-500">
++                        No master image uploaded
++                    </div>
++
++                    <p v-if="masterUrl"
++                       class="mt-2 text-sm text-gray-500">
++                        {{ library.master_width }}
++                        ×
++                        {{ library.master_height }}
++                    </p>
++                </div>
++
++                <div class="space-y-4">
++
++                    <div v-if="masterUrl"
++                         class="flex flex-wrap gap-2">
++
++                        <button class="wm-button"
++                                @click="copyUrl(masterUrl)">
++                            {{ copied === masterUrl
++                                ? 'Copied!'
++                                : 'Copy URL' }}
++                        </button>
++
++                        <a class="wm-button"
++                           :href="masterUrl"
++                           target="_blank"
++                           rel="noopener noreferrer">
++                            View
++                        </a>
++                    </div>
++
++                    <form class="space-y-3"
++                          @submit.prevent="uploadMaster">
++
++                        <input
++                            type="file"
++                            accept="image/png,image/jpeg"
++                            required
++                            @change="masterForm.image = $event.target.files[0]">
++
++                        <button
++                            class="wm-button wm-primary"
++                            :disabled="masterForm.processing">
++                            Upload / Replace Master
++                        </button>
++                    </form>
++
++                    <div class="flex flex-wrap gap-2">
++
++                        <select v-model="mode"
++                                class="wm-input">
++                            <option value="fit">Fit</option>
++                            <option value="crop">Crop</option>
++                            <option value="stretch">Stretch</option>
++                        </select>
++
++                        <button class="wm-button"
++                                :disabled="busy"
++                                @click="action('resize_mode', {
++                                    resize_mode: mode
++                                })">
++                            Save Resize Mode
++                        </button>
++                    </div>
++
++                    <p class="text-sm text-gray-500">
++                        Replacing the master image does not
++                        overwrite protected custom wallpapers.
++                    </p>
++                </div>
++
++            </div>
++        </section>
++
++        <section v-if="activeTab === 'resolutions' && library"
++                 class="space-y-4">
++
++            <div class="wm-panel flex flex-wrap items-center justify-between gap-3">
++
++                <h2 class="text-lg font-semibold">
++                    Resolution Manager
++                </h2>
++
++                <button class="wm-button wm-primary"
++                        :disabled="busy || !masterUrl"
++                        @click="action('generate_all')">
++                    Regenerate Required Sizes
++                </button>
++            </div>
++
++            <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
++
++                <article v-for="size in sizes"
++                         :key="size.key"
++                         class="wm-panel space-y-3">
++
++                    <div class="flex justify-between gap-2">
++                        <h3 class="text-lg font-semibold">
++                            {{ size.width }} × {{ size.height }}
++                        </h3>
++
++                        <span v-if="size.custom_enabled"
++                              class="text-sm font-medium text-green-700">
++                            Protected Custom
++                        </span>
++                    </div>
++
++                    <div class="grid grid-cols-2 gap-2 text-sm">
++                        <div>
++                            <p class="text-gray-500">
++                                Compatible Phones
++                            </p>
++                            <p class="font-semibold">
++                                {{ size.quantity }}
++                            </p>
++                        </div>
++                        <div>
++                            <p class="text-gray-500">
++                                Assigned Phones
++                            </p>
++                            <p class="font-semibold text-green-700">
++                                {{ size.assigned_quantity }}
++                            </p>
++                        </div>
++                    </div>
++
++                    <img v-if="size.url"
++                         :src="size.url"
++                         alt="Wallpaper preview"
++                         class="wm-preview">
++
++                    <div v-else
++                         class="rounded-lg bg-gray-100 p-8 text-center text-gray-500">
++                        Not generated
++                    </div>
++
++                    <div v-if="size.url"
++                         class="flex flex-wrap gap-2">
++
++                        <button class="wm-button"
++                                @click="copyUrl(size.url)">
++                            {{ copied === size.url
++                                ? 'Copied!'
++                                : 'Copy URL' }}
++                        </button>
++
++                        <a class="wm-button"
++                           :href="size.url"
++                           target="_blank"
++                           rel="noopener noreferrer">
++                            View
++                        </a>
++
++                        <a class="wm-button"
++                           :href="size.url"
++                           download>
++                            Download
++                        </a>
++                    </div>
++
++                    <label class="block text-sm font-medium">
++                        Upload Custom Image
++                        <input type="file"
++                               class="mt-2 block w-full text-sm"
++                               accept="image/png,image/jpeg"
++                               :disabled="busy"
++                               @change="uploadCustom(size, $event)">
++                    </label>
++
++                    <div class="flex flex-wrap gap-2">
++
++                        <button
++                            v-if="!size.custom_enabled"
++                            class="wm-button"
++                            :disabled="busy || !masterUrl"
++                            @click="action('generate', size)">
++                            Generate
++                        </button>
++
++                        <button
++                            v-if="size.custom_enabled"
++                            class="wm-button"
++                            :disabled="busy || !masterUrl"
++                            @click="action('revert', size)">
++                            Revert to Master
++                        </button>
++
++                        <button
++                            v-else-if="size.has_custom"
++                            class="wm-button"
++                            :disabled="busy"
++                            @click="action('restore', size)">
++                            Restore Custom
++                        </button>
++
++                        <button
++                            v-if="size.has_variant"
++                            class="wm-button wm-danger"
++                            :disabled="busy || size.assigned_quantity > 0"
++                            :title="size.assigned_quantity > 0
++                                ? 'Resolution is assigned to phones'
++                                : 'Delete unused resolution'"
++                            @click="deleteResolution(size)">
++                            Delete
++                        </button>
++                    </div>
++
++                </article>
++            </div>
++
++            <div class="wm-panel">
++                <h3 class="mb-3 font-semibold">
++                    Generate Additional Resolution
++                </h3>
++
++                <form class="flex flex-wrap gap-2"
++                      @submit.prevent="action('generate', customSize)">
++
++                    <input type="number"
++                           v-model.number="customSize.width"
++                           min="1" max="4096" required
++                           class="wm-input w-28">
++
++                    <span class="self-center">×</span>
++
++                    <input type="number"
++                           v-model.number="customSize.height"
++                           min="1" max="4096" required
++                           class="wm-input w-28">
++
++                    <button class="wm-button wm-primary"
++                            :disabled="busy || !masterUrl">
++                        Generate Size
++                    </button>
++                </form>
++            </div>
++
++        </section>
++
++        <!-- FSPBX_WALLPAPER_DEFAULT_UI_V1 -->
++        <section v-if="activeTab === 'defaults'"
++                 class="wm-panel space-y-5">
++
++            <h2 class="text-lg font-semibold">
++                {{ scope === 'global'
++                    ? 'Global Default Wallpaper'
++                    : 'Customer Default Wallpaper' }}
++            </h2>
++
++            <p class="text-sm text-gray-500">
++                Default wallpapers apply to compatible devices
++                configured to inherit their wallpaper.
++                Individual device overrides take priority.
++            </p>
++
++            <div class="space-y-3">
++
++                <label v-if="scope !== 'global'"
++                       class="flex items-center gap-2">
++                    <input type="radio"
++                           v-model="defaultMode"
++                           value="inherit">
++                    Inherit global default
++                </label>
++
++                <label class="flex items-center gap-2">
++                    <input type="radio"
++                           v-model="defaultMode"
++                           value="library">
++                    Select default wallpaper library
++                </label>
++
++                <label class="flex items-center gap-2">
++                    <input type="radio"
++                           v-model="defaultMode"
++                           value="unmanaged">
++                    Disable default wallpaper management
++                </label>
++
++            </div>
++
++            <div v-if="defaultMode === 'library'"
++                 class="space-y-3">
++
++                <select v-model="defaultLibraryUuid"
++                        class="wm-input">
++
++                    <option value="" disabled>
++                        Select wallpaper library
++                    </option>
++
++                    <option v-for="item in libraries"
++                            :key="item.library_uuid"
++                            :value="item.library_uuid"
++                            :disabled="!item.master_path">
++                        {{ item.name }}
++                    </option>
++
++                </select>
++
++                <img v-if="defaultLibrary?.master_path"
++                     :src="'/' + defaultLibrary.master_path"
++                     alt="Default wallpaper preview"
++                     class="wm-preview">
++
++            </div>
++
++            <div class="rounded-md bg-gray-100 p-3 text-sm">
++                Saving default settings generates the required
++                wallpaper resolutions but does not automatically
++                synchronize telephones.
++            </div>
++
++            <button class="wm-button wm-primary"
++                    :disabled="busy || (
++                        defaultMode === 'library' &&
++                        !defaultLibrary?.master_path
++                    )"
++                    @click="saveDefault">
++                Save Default
++            </button>
++
++        </section>
++        <!-- FSPBX_WALLPAPER_DEFAULT_UI_V1_END -->
++
++        <section v-if="activeTab === 'inventory'"
++                 class="wm-panel">
++
++            <div class="mb-4 flex items-center justify-between">
++
++                <h2 class="text-lg font-semibold">
++                    Identified Telephone Models
++                </h2>
++
++                <button class="wm-button"
++                        @click="navigate(scope, selectedLibrary)">
++                    Rescan Inventory
++                </button>
++            </div>
++
++            <table class="w-full text-left text-sm">
++                <thead class="border-b text-gray-500">
++                    <tr>
++                        <th class="p-3">Model</th>
++                        <th class="p-3">Quantity</th>
++                    </tr>
++                </thead>
++
++                <tbody>
++                    <tr v-for="(quantity, model) in inventory.models"
++                        :key="model"
++                        class="border-b">
++                        <td class="p-3">{{ model }}</td>
++                        <td class="p-3">{{ quantity }}</td>
++                    </tr>
++                </tbody>
++            </table>
++
++            <p v-if="inventory.unknown"
++               class="mt-4 text-sm text-amber-700">
++                {{ inventory.unknown }} devices require model identification.
++            </p>
++
++        </section>
++
++        <p class="text-xs text-gray-500">
++            Wallpaper Manager v0.2 development preview.
++            Managed wallpapers are supplied during telephone provisioning.
++        </p>
++
++    </div>
++</template>
++
++<style scoped>
++.wm-panel {
++    background: white;
++    border: 1px solid #e5e7eb;
++    border-radius: 8px;
++    padding: 18px;
++}
++.wm-button {
++    display: inline-block;
++    padding: 8px 12px;
++    border: 1px solid #d1d5db;
++    border-radius: 6px;
++    background: white;
++    font-size: 14px;
++    text-decoration: none;
++    cursor: pointer;
++}
++.wm-danger {
++    color: #b91c1c;
++    border-color: #fecaca;
++}
++.wm-danger:hover {
++    background: #fef2f2;
++}
++.wm-primary {
++    color: white;
++    background: #4f46e5;
++    border-color: #4f46e5;
++}
++.wm-input {
++    border: 1px solid #d1d5db;
++    border-radius: 6px;
++    padding: 8px 12px;
++    font-size: 14px;
++}
++.wm-preview {
++    width: 100%;
++    height: 200px;
++    object-fit: contain;
++    background: #f3f4f6;
++    border-radius: 6px;
++}
++button:disabled {
++    opacity: 0.5;
++    cursor: not-allowed;
++}
++</style>
+diff --git a/resources/js/Pages/components/DeviceWallpaper.vue b/resources/js/Pages/components/DeviceWallpaper.vue
+new file mode 100644
+index 0000000..74b2f0c
+--- /dev/null
++++ b/resources/js/Pages/components/DeviceWallpaper.vue
+@@ -0,0 +1,433 @@
++<script setup>
++import axios from 'axios'
++import { ref, computed, watch } from 'vue'
++
++const props = defineProps({
++    deviceUuid: {
++        type: String,
++        required: true,
++    },
++})
++
++const data = ref(null)
++const loading = ref(false)
++const saving = ref(false)
++const error = ref('')
++const status = ref('')
++const modelOverride = ref('')
++const mode = ref('inherit')
++const libraryUuid = ref('')
++let requestId = 0
++
++const endpoint = computed(() =>
++    '/wallpaper-manager/devices/' +
++    encodeURIComponent(props.deviceUuid)
++)
++
++const phone = computed(() => {
++    const resolution = data.value.display_models[modelOverride.value]
++    if (!modelOverride.value || resolution === undefined) {
++        return data.value.automatic_phone
++    }
++
++    return {
++        vendor: data.value.automatic_phone.vendor,
++        model: modelOverride.value,
++        resolution,
++        source: 'manual',
++        status: resolution ? 'identified' : 'no_display',
++    }
++})
++
++const matchesSavedResolution = computed(() =>
++    phone.value.resolution?.join('x') ===
++    data.value.phone.resolution?.join('x')
++)
++
++const selected = computed(() =>
++    data.value?.libraries?.find(
++        library =>
++            library.library_uuid === libraryUuid.value
++    )
++)
++
++const inheritedPreview = computed(() =>
++    data.value?.inherited_preview || null
++)
++
++function applyData(result) {
++    data.value = result
++    modelOverride.value = Object.hasOwn(
++        result.display_models,
++        result.assignment.model_override
++    ) ? result.assignment.model_override : ''
++    mode.value = result.assignment.mode
++    libraryUuid.value =
++        result.assignment.library_uuid || ''
++}
++
++function errorMessage(e) {
++    return e.response?.data?.message
++        || 'Wallpaper operation failed.'
++}
++
++async function load() {
++    const id = ++requestId
++    loading.value = true
++    error.value = ''
++    status.value = ''
++    data.value = null
++
++    try {
++        const response = await axios.get(
++            endpoint.value
++        )
++
++        if (id !== requestId) return
++
++        applyData(response.data)
++
++    } catch (e) {
++        if (id === requestId) {
++            error.value = errorMessage(e)
++        }
++    } finally {
++        if (id === requestId) {
++            loading.value = false
++        }
++    }
++}
++
++async function save() {
++    const id = requestId
++    saving.value = true
++    error.value = ''
++    status.value = ''
++
++    try {
++        const response = await axios.post(
++            endpoint.value,
++            {
++                model_override: modelOverride.value || null,
++                mode: mode.value,
++                library_uuid:
++                    mode.value === 'library'
++                        ? libraryUuid.value
++                        : null,
++            }
++        )
++
++        if (id !== requestId) return
++
++        applyData(response.data)
++
++        const syncMessages = {
++            queued: 'Synchronization queued.',
++            not_registered: 'No matching telephone registration found. The wallpaper will be available at the next provisioning request.',
++            no_line: 'No telephone line is configured.',
++            ambiguous: 'Multiple registrations found. Automatic synchronization was skipped to avoid affecting another telephone.',
++            unsupported: 'Synchronization is not supported for this registration.',
++            failed: 'Synchronization failed. The wallpaper assignment remains saved.',
++        }
++
++        status.value =
++            'Wallpaper assignment saved. ' +
++            (syncMessages[response.data.sync?.status] ||
++             'Synchronization status unavailable.')
++
++    } catch (e) {
++        if (id === requestId) {
++            error.value = errorMessage(e)
++        }
++    } finally {
++        saving.value = false
++    }
++}
++
++watch(
++    () => props.deviceUuid,
++    load,
++    { immediate: true }
++)
++</script>
++
++<template>
++    <div class="space-y-5">
++
++        <h4 class="text-lg font-semibold text-gray-900">
++            Device Wallpaper
++        </h4>
++
++        <div v-if="error"
++             class="rounded bg-red-50 p-3 text-sm text-red-700">
++            {{ error }}
++        </div>
++
++        <div v-if="status"
++             class="rounded bg-green-50 p-3 text-sm text-green-700">
++            {{ status }}
++        </div>
++
++        <p v-if="loading" class="text-sm text-gray-500">
++            Loading wallpaper settings...
++        </p>
++
++        <div v-if="data && !loading"
++             class="space-y-5">
++
++            <div class="grid grid-cols-2 gap-4 rounded-lg bg-white p-4">
++
++                <div>
++                    <p class="text-xs text-gray-500">
++                        Manufacturer
++                    </p>
++                    <p class="font-medium uppercase">
++                        {{ phone.vendor }}
++                    </p>
++                </div>
++
++                <div>
++                    <p class="text-xs text-gray-500">
++                        Model
++                    </p>
++                    <p class="font-medium">
++                        {{ phone.model || 'Unknown' }}
++                    </p>
++                </div>
++
++                <div>
++                    <p class="text-xs text-gray-500">
++                        Display Resolution
++                    </p>
++
++                    <p class="font-medium">
++                        {{ phone.resolution
++                            ? phone.resolution.join(' × ')
++                            : 'Unknown / unsupported' }}
++                    </p>
++                </div>
++
++                <div>
++                    <p class="text-xs text-gray-500">
++                        Model Detection
++                    </p>
++                    <p class="font-medium">
++                        {{ phone.source === 'manual' ? 'Manual selection' : phone.source || 'Unknown' }}
++                    </p>
++                </div>
++
++            </div>
++
++            <div v-if="Object.keys(data.display_models).length">
++                <label for="wallpaper-model" class="block text-sm font-semibold">
++                    Phone model for wallpaper
++                </label>
++                <select id="wallpaper-model"
++                        v-model="modelOverride"
++                        :disabled="saving"
++                        class="mt-1 block w-full rounded-md border-gray-300 text-sm">
++                    <option value="">Automatic detection</option>
++                    <option v-for="(resolution, model) in data.display_models"
++                            :key="model"
++                            :value="model">
++                        {{ model }}{{ resolution ? ' (' + resolution.join(' × ') + ')' : '' }}
++                    </option>
++                </select>
++            </div>
++
++            <div v-if="phone.status === 'unknown'"
++                 class="rounded bg-amber-50 p-3 text-sm text-amber-800">
++                Select a phone model to set its display resolution before assigning a wallpaper.
++            </div>
++
++            <div v-if="phone.status === 'no_display'"
++                 class="rounded bg-gray-100 p-3 text-sm">
++                This device does not support wallpapers.
++            </div>
++
++            <div class="space-y-3">
++
++                <label class="block text-sm font-semibold">
++                    Wallpaper Assignment
++                </label>
++
++                <label class="flex items-center gap-2">
++                    <input type="radio"
++                           v-model="mode"
++                           value="inherit">
++                    Inherit customer or global default
++                </label>
++
++                <label class="flex items-center gap-2">
++                    <input type="radio"
++                           v-model="mode"
++                           value="library"
++                           :disabled="phone.status !== 'identified'">
++                    Select wallpaper library
++                </label>
++
++                <label class="flex items-center gap-2">
++                    <input type="radio"
++                           v-model="mode"
++                           value="unmanaged">
++                    Do not manage wallpaper
++                </label>
++
++            </div>
++
++            <div v-if="mode === 'library'"
++                 class="space-y-3">
++
++                <select
++                    v-model="libraryUuid"
++                    class="block w-full rounded-md border-gray-300 text-sm">
++
++                    <option value="" disabled>
++                        Select a wallpaper
++                    </option>
++
++                    <optgroup label="Customer Wallpapers">
++                        <option
++                            v-for="item in data.libraries.filter(
++                                l => l.scope === 'customer'
++                            )"
++                            :key="item.library_uuid"
++                            :value="item.library_uuid">
++                            {{ item.name }}
++                        </option>
++                    </optgroup>
++
++                    <optgroup label="Global Wallpapers">
++                        <option
++                            v-for="item in data.libraries.filter(
++                                l => l.scope === 'global'
++                            )"
++                            :key="item.library_uuid"
++                            :value="item.library_uuid">
++                            {{ item.name }}
++                        </option>
++                    </optgroup>
++
++                </select>
++
++                <div v-if="matchesSavedResolution && selected?.preview"
++                     class="space-y-2">
++
++                    <img
++                        :src="selected.preview"
++                        alt="Telephone wallpaper preview"
++                        class="max-h-64 max-w-full rounded-md border bg-white object-contain">
++
++                    <a :href="selected.preview"
++                       target="_blank"
++                       rel="noopener noreferrer"
++                       class="text-sm text-indigo-600">
++                        View Full Image
++                    </a>
++                </div>
++
++                <p v-else-if="selected?.has_master"
++                   class="text-sm text-gray-500">
++                    The correct resolution will be generated
++                    when you save this assignment.
++                </p>
++
++                <p v-else-if="selected"
++                   class="text-sm text-amber-700">
++                    This library does not contain a master image.
++                </p>
++
++            </div>
++
++            <!-- FSPBX_WALLPAPER_DEVICE_PREVIEW_V1 -->
++            <div v-if="mode === 'inherit'"
++                 class="rounded-lg border bg-white p-4 space-y-2">
++
++                <h4 class="text-sm font-semibold">
++                    Wallpaper Preview
++                </h4>
++
++                <p class="text-xs text-gray-500">
++                    {{ inheritedPreview?.source }}
++                </p>
++
++                <p v-if="inheritedPreview?.library"
++                   class="text-sm font-medium">
++                    {{ inheritedPreview.library.name }}
++                </p>
++
++                <img
++                    v-if="matchesSavedResolution && inheritedPreview?.library?.ready"
++                    :src="inheritedPreview.library.preview"
++                    alt="Inherited telephone wallpaper"
++                    class="max-h-40 max-w-full rounded border object-contain">
++
++                <template v-else-if="inheritedPreview?.library?.master_preview">
++                    <img
++                        :src="inheritedPreview.library.master_preview"
++                        alt="Master wallpaper"
++                        class="max-h-40 max-w-full rounded border object-contain">
++
++                    <p class="text-xs text-amber-700">
++                        Master image preview only.
++                        The telephone resolution is not ready.
++                    </p>
++                </template>
++
++                <p v-else class="text-sm text-gray-500">
++                    No managed wallpaper preview is available.
++                </p>
++
++                <p v-if="phone.resolution"
++                   class="text-xs text-gray-500">
++                    Telephone resolution:
++                    {{ phone.resolution.join(' × ') }}
++                </p>
++
++            </div>
++
++            <div v-if="mode === 'unmanaged'"
++                 class="rounded-lg border bg-white p-3 text-sm text-gray-500">
++                Wallpaper Manager will not override the existing
++                telephone wallpaper configuration.
++            </div>
++            <!-- FSPBX_WALLPAPER_DEVICE_PREVIEW_V1_END -->
++
++            <div class="flex items-center justify-between gap-3">
++
++                <a href="/wallpaper-manager"
++                   target="_blank"
++                   rel="noopener noreferrer"
++                   class="text-sm text-indigo-600">
++                    Open Wallpaper Manager
++                </a>
++
++                <button
++                    type="button"
++                    class="rounded-md bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
++                    :disabled="saving || (
++                        mode === 'library' &&
++                        (!selected ||
++                         (matchesSavedResolution && !selected.has_master && !selected.ready) ||
++                         phone.status !== 'identified')
++                    )"
++                    @click="save">
++
++                    {{ saving
++                        ? 'Saving...'
++                        : 'Save Wallpaper' }}
++
++                </button>
++
++            </div>
++
++            <p class="text-xs text-gray-500">
++                Saving a wallpaper requests automatic
++                synchronization without requesting a reboot.
++                The telephone applies the wallpaper when
++                it completes provisioning.
++            </p>
++
++        </div>
++    </div>
++</template>
+diff --git a/resources/js/Pages/components/forms/UpdateDeviceForm.vue b/resources/js/Pages/components/forms/UpdateDeviceForm.vue
+index b9b3878..80fdf23 100644
+--- a/resources/js/Pages/components/forms/UpdateDeviceForm.vue
++++ b/resources/js/Pages/components/forms/UpdateDeviceForm.vue
+@@ -176,2 +176,7 @@
+                                                     :conditions="[() => options?.permissions?.manage_device_cloud_provisioning_settings && options.cloud_provider_available]" />
++                                                <!-- FSPBX_WALLPAPER_DEVICE_TAB -->
++                                                <FormTab name="wallpaper"
++                                                    :label="$t('Wallpaper')"
++                                                    :elements="['wallpaper_panel']"
++                                                    :conditions="[() => options?.permissions?.is_superadmin && !!options?.item?.device_uuid]" />
+                                                 <FormTab name="advanced" :label="$t('Advanced')" :elements="[
+@@ -192,2 +197,9 @@
+ 
++                                                <StaticElement name="wallpaper_panel">
++                                                    <DeviceWallpaper
++                                                        v-if="options?.permissions?.is_superadmin && options?.item?.device_uuid"
++                                                        :key="options.item.device_uuid"
++                                                        :device-uuid="options.item.device_uuid" />
++                                                </StaticElement>
++
+                                                 <StaticElement name="h4" tag="h4" :content="$t('Device Settings')" />
+@@ -1378,2 +1390,4 @@
+ <script setup>
++import DeviceWallpaper from '../DeviceWallpaper.vue'
++
+ import { ref, reactive, computed } from "vue";
+diff --git a/resources/views/wallpaper-manager/index.blade.php b/resources/views/wallpaper-manager/index.blade.php
+new file mode 100644
+index 0000000..c41c158
+--- /dev/null
++++ b/resources/views/wallpaper-manager/index.blade.php
+@@ -0,0 +1,448 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++    <meta charset="UTF-8">
++    <meta name="viewport"
++          content="width=device-width, initial-scale=1">
++    <title>Wallpaper Manager</title>
++
++    <style>
++        * { box-sizing: border-box; }
++        body {
++            font: 15px system-ui, sans-serif;
++            background: #f4f6fa;
++            color: #263448;
++            margin: 0;
++        }
++        header {
++            background: #172d45;
++            color: white;
++            padding: 22px;
++        }
++        header a { color: white; }
++        main {
++            max-width: 1200px;
++            margin: auto;
++            padding: 24px;
++        }
++        section, article {
++            background: white;
++            border: 1px solid #dce2eb;
++            border-radius: 10px;
++            padding: 20px;
++            margin-bottom: 18px;
++        }
++        h1, h2, h3 { margin-top: 0; }
++        button, .button, select, input {
++            font: inherit;
++            padding: 9px 12px;
++            border-radius: 6px;
++            border: 1px solid #cbd5e1;
++        }
++        button, .button {
++            background: #fff;
++            color: #263448;
++            cursor: pointer;
++            text-decoration: none;
++            display: inline-block;
++        }
++        .primary {
++            background: #205c99;
++            color: white;
++            border-color: #205c99;
++        }
++        .row {
++            display: flex;
++            align-items: center;
++            flex-wrap: wrap;
++            gap: 12px;
++        }
++        .grid {
++            display: grid;
++            grid-template-columns:
++                repeat(auto-fit,minmax(280px,1fr));
++            gap: 16px;
++        }
++        .preview {
++            width: 100%;
++            max-height: 240px;
++            object-fit: contain;
++            background: #edf1f6;
++            border-radius: 6px;
++        }
++        .protected {
++            color: #167045;
++            font-weight: bold;
++        }
++        .notice {
++            padding: 14px;
++            background: #eaf1fb;
++            margin-bottom: 16px;
++        }
++        .error {
++            color: #a52828;
++            background: #fff0f0;
++        }
++        .muted { color: #64748b; }
++        form { margin: 8px 0; }
++        input[type=file] {
++            max-width: 100%;
++        }
++    </style>
++</head>
++<body>
++
++<header>
++    <a href="{{ url('/dashboard') }}">
++        &larr; FSPBX Dashboard
++    </a>
++    <h1>Wallpaper Manager</h1>
++    <div>{{ $domainName }}</div>
++</header>
++
++<main>
++
++    <section class="row">
++        <a class="button {{ $scope === 'domain' ? 'primary' : '' }}"
++           href="{{ route('wallpaper-manager.index', ['scope'=>'domain']) }}">
++            Customer Wallpapers
++        </a>
++
++        <a class="button {{ $scope === 'global' ? 'primary' : '' }}"
++           href="{{ route('wallpaper-manager.index', ['scope'=>'global']) }}">
++            Global Wallpapers
++        </a>
++    </section>
++
++    @if(session('status'))
++        <div class="notice">{{ session('status') }}</div>
++    @endif
++
++    @if($errors->any())
++        <div class="notice error">
++            @foreach($errors->all() as $error)
++                <div>{{ $error }}</div>
++            @endforeach
++        </div>
++    @endif
++
++    <section>
++        <h2>Wallpaper Library</h2>
++
++        <form method="GET"
++              action="{{ route('wallpaper-manager.index') }}">
++            <input type="hidden"
++                   name="scope" value="{{ $scope }}">
++
++            <select name="library">
++                @foreach($libraries as $item)
++                    <option value="{{ $item->library_uuid }}"
++                        @selected($library && $library->library_uuid === $item->library_uuid)>
++                        {{ $item->name }}
++                    </option>
++                @endforeach
++            </select>
++
++            <button type="submit">Open Library</button>
++        </form>
++
++        <form method="POST"
++              action="{{ route('wallpaper-manager.action') }}">
++            @csrf
++            <input type="hidden" name="scope"
++                   value="{{ $scope }}">
++            <input type="hidden" name="action"
++                   value="create">
++
++            <input name="name" required maxlength="150"
++                   placeholder="New library name">
++
++            <button class="primary">
++                Create Library
++            </button>
++        </form>
++    </section>
++
++    <section>
++        <h2>Phone Inventory</h2>
++
++        <div class="row">
++            <span>Total: <b>{{ $inventory['total'] }}</b></span>
++            <span>Identified: <b>{{ $inventory['identified'] }}</b></span>
++            <span>Unknown: <b>{{ $inventory['unknown'] }}</b></span>
++            <span>No display: <b>{{ $inventory['no_display'] }}</b></span>
++        </div>
++
++        <p>Required resolutions:
++            <b>{{ count($inventory['resolutions']) }}</b>
++        </p>
++
++        <a class="button"
++           href="{{ request()->fullUrl() }}">
++            Rescan Inventory
++        </a>
++    </section>
++
++    @if($library)
++
++    <section>
++        <h2>Master Image — {{ $library->name }}</h2>
++
++        @if($library->master_path)
++            @php
++                $masterUrl = $service->publicUrl(
++                    $library->master_path, $baseUrl
++                );
++            @endphp
++
++            <img class="preview" src="{{ $masterUrl }}"
++                 alt="Master wallpaper">
++
++            <p>
++                {{ $library->master_width }}
++                ×
++                {{ $library->master_height }}
++            </p>
++
++            <div class="row">
++                <button type="button"
++                    data-copy="{{ $masterUrl }}">
++                    Copy URL
++                </button>
++
++                <a class="button" href="{{ $masterUrl }}"
++                   target="_blank" rel="noopener noreferrer">
++                    View Image
++                </a>
++            </div>
++        @endif
++
++        <form method="POST"
++              enctype="multipart/form-data"
++              action="{{ route('wallpaper-manager.action') }}">
++            @csrf
++            <input type="hidden" name="scope"
++                   value="{{ $scope }}">
++            <input type="hidden" name="library"
++                   value="{{ $library->library_uuid }}">
++            <input type="hidden" name="action"
++                   value="master">
++
++            <input type="file" name="image"
++                   accept="image/png,image/jpeg" required>
++
++            <button class="primary">
++                Upload / Replace Master
++            </button>
++        </form>
++
++        <form method="POST"
++              action="{{ route('wallpaper-manager.action') }}">
++            @csrf
++            <input type="hidden" name="scope"
++                   value="{{ $scope }}">
++            <input type="hidden" name="library"
++                   value="{{ $library->library_uuid }}">
++            <input type="hidden" name="action"
++                   value="resize_mode">
++
++            <select name="resize_mode">
++                @foreach(['fit','crop','stretch'] as $mode)
++                    <option value="{{ $mode }}"
++                        @selected($library->resize_mode === $mode)>
++                        {{ ucfirst($mode) }}
++                    </option>
++                @endforeach
++            </select>
++
++            <button>Save Resize Mode</button>
++        </form>
++
++        <p class="muted">
++            Master replacement does not overwrite
++            custom images.
++        </p>
++    </section>
++
++    <section>
++        <h2>Resolution Manager</h2>
++
++        <form method="POST"
++              action="{{ route('wallpaper-manager.action') }}">
++            @csrf
++            <input type="hidden" name="scope"
++                   value="{{ $scope }}">
++            <input type="hidden" name="library"
++                   value="{{ $library->library_uuid }}">
++            <input type="hidden" name="action"
++                   value="generate_all">
++
++            <button class="primary">
++                Regenerate Required Sizes
++            </button>
++        </form>
++
++        <div class="grid">
++        @foreach($sizes as $key => $size)
++
++            @php
++                $variant = $variants->get($key);
++                $path = $variant?->activePath();
++                $imageUrl = $path
++                    ? $service->publicUrl($path, $baseUrl)
++                    : null;
++            @endphp
++
++            <article>
++                <h3>
++                    {{ $size['width'] }}
++                    ×
++                    {{ $size['height'] }}
++                </h3>
++
++                <p>{{ $size['quantity'] }} configured phones</p>
++
++                @if($imageUrl)
++                    <img class="preview"
++                         src="{{ $imageUrl }}"
++                         alt="Wallpaper preview">
++
++                    <p class="{{ $variant->custom_enabled ? 'protected' : 'muted' }}">
++                        {{ $variant->custom_enabled
++                            ? 'Custom — Protected'
++                            : 'Automatically Generated' }}
++                    </p>
++
++                    <div class="row">
++                        <button type="button"
++                                data-copy="{{ $imageUrl }}">
++                            Copy URL
++                        </button>
++
++                        <a class="button"
++                           href="{{ $imageUrl }}"
++                           target="_blank"
++                           rel="noopener noreferrer">
++                            View
++                        </a>
++
++                        <a class="button"
++                           href="{{ $imageUrl }}" download>
++                            Download
++                        </a>
++                    </div>
++                @else
++                    <p class="muted">Not generated</p>
++                @endif
++
++                <form method="POST"
++                      enctype="multipart/form-data"
++                      action="{{ route('wallpaper-manager.action') }}">
++                    @csrf
++                    <input type="hidden" name="scope"
++                           value="{{ $scope }}">
++                    <input type="hidden" name="library"
++                           value="{{ $library->library_uuid }}">
++                    <input type="hidden" name="width"
++                           value="{{ $size['width'] }}">
++                    <input type="hidden" name="height"
++                           value="{{ $size['height'] }}">
++
++                    <input type="file" name="image"
++                           accept="image/png,image/jpeg"
++                           required>
++
++                    <button name="action" value="custom">
++                        Upload Custom Image
++                    </button>
++                </form>
++
++                <form method="POST"
++                      action="{{ route('wallpaper-manager.action') }}">
++                    @csrf
++                    <input type="hidden" name="scope"
++                           value="{{ $scope }}">
++                    <input type="hidden" name="library"
++                           value="{{ $library->library_uuid }}">
++                    <input type="hidden" name="width"
++                           value="{{ $size['width'] }}">
++                    <input type="hidden" name="height"
++                           value="{{ $size['height'] }}">
++
++                    @if(!$variant?->custom_enabled)
++                        <button name="action" value="generate">
++                            Generate
++                        </button>
++                    @endif
++
++                    @if($variant?->custom_enabled)
++                        <button name="action" value="revert">
++                            Revert to Master
++                        </button>
++                    @elseif($variant?->custom_path)
++                        <button name="action" value="restore">
++                            Restore Custom
++                        </button>
++                    @endif
++                </form>
++            </article>
++
++        @endforeach
++        </div>
++
++        <h3>Generate Custom Resolution</h3>
++
++        <form method="POST"
++              action="{{ route('wallpaper-manager.action') }}">
++            @csrf
++            <input type="hidden" name="scope"
++                   value="{{ $scope }}">
++            <input type="hidden" name="library"
++                   value="{{ $library->library_uuid }}">
++            <input type="hidden" name="action"
++                   value="generate">
++
++            <input type="number" name="width"
++                   min="1" max="4096" required
++                   placeholder="Width">
++
++            <input type="number" name="height"
++                   min="1" max="4096" required
++                   placeholder="Height">
++
++            <button>Generate Size</button>
++        </form>
++    </section>
++
++    @endif
++
++    <p class="muted">
++        Wallpaper Manager — Pilot Release.
++        Automatic phone provisioning is not yet enabled.
++    </p>
++
++</main>
++
++<script>
++document.querySelectorAll('[data-copy]').forEach(button => {
++    button.addEventListener('click', async () => {
++        try {
++            await navigator.clipboard.writeText(
++                button.dataset.copy
++            );
++            button.textContent = 'Copied!';
++            setTimeout(() => {
++                button.textContent = 'Copy URL';
++            }, 1500);
++        } catch (error) {
++            window.prompt(
++                'Copy this image URL:',
++                button.dataset.copy
++            );
++        }
++    });
++});
++</script>
++
++</body>
++</html>
+diff --git a/resources/wallpaper-manager/factory/default.json b/resources/wallpaper-manager/factory/default.json
+new file mode 100644
+index 0000000..cd7af86
+--- /dev/null
++++ b/resources/wallpaper-manager/factory/default.json
+@@ -0,0 +1,12 @@
++{
++    "identifier": "factory-default",
++    "name": "Default",
++    "description": "Factory default wallpaper supplied with FSPBX Wallpaper Manager.",
++    "scope": "global",
++    "master_file": "default-master.png",
++    "width": 1666,
++    "height": 944,
++    "resize_mode": "stretch",
++    "format": "png",
++    "version": 1
++}
+diff --git a/routes/wallpaper-manager.php b/routes/wallpaper-manager.php
+new file mode 100644
+index 0000000..780dce5
+--- /dev/null
++++ b/routes/wallpaper-manager.php
+@@ -0,0 +1,46 @@
++<?php
++
++use Illuminate\Support\Facades\Route;
++use App\Http\Controllers\WallpaperManagerController;
++
++Route::middleware(['auth'])
++    ->prefix('wallpaper-manager')
++    ->name('wallpaper-manager.')
++    ->group(function () {
++
++        Route::get(
++            '/',
++            [WallpaperManagerController::class, 'index']
++        )->name('index');
++
++        Route::post(
++            '/action',
++            [WallpaperManagerController::class, 'action']
++        )->name('action');
++
++    });
++
++
++// FSPBX_DEVICE_WALLPAPER_ROUTES
++Route::middleware(['auth'])
++    ->prefix('wallpaper-manager/devices')
++    ->name('wallpaper-manager.devices.')
++    ->group(function () {
++
++        Route::get(
++            '/{deviceUuid}',
++            [
++                \App\Http\Controllers\DeviceWallpaperController::class,
++                'show'
++            ]
++        )->name('show');
++
++        Route::post(
++            '/{deviceUuid}',
++            [
++                \App\Http\Controllers\DeviceWallpaperController::class,
++                'save'
++            ]
++        )->name('save');
++    });
++// FSPBX_DEVICE_WALLPAPER_ROUTES_END
+diff --git a/routes/web.php b/routes/web.php
+index 75583e5..c356d1f 100644
+--- a/routes/web.php
++++ b/routes/web.php
+@@ -516 +516,5 @@ Route::group(['middleware' => 'auth'], function () {
+ //Route::get('/dashboard', [App\Http\Controllers\HomeController::class, 'index'])->name('dashboard');
++
++// FSPBX_WALLPAPER_MANAGER_V1
++require __DIR__ . '/wallpaper-manager.php';
++// FSPBX_WALLPAPER_MANAGER_V1_END

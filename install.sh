@@ -2,9 +2,10 @@
 
 set -Eeuo pipefail
 
-VERSION="0.2.3"
+VERSION="0.3.0"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FSPBX_DIR="${FSPBX_DIR:-/var/www/fspbx}"
+RELEASE_PACKAGE="$REPO_DIR/releases/v2.3.7"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -49,6 +50,12 @@ check_mod() {
 }
 
 check_all() {
+    if [[ "$RELEASE_MATCH" == true ]]; then
+        FSPBX_DIR="$FSPBX_DIR" bash "$RELEASE_PACKAGE/install.sh" --status all
+        check_mod "integrations/mobile-app-self-service"
+        return
+    fi
+
     while IFS= read -r -d '' manifest; do
         package="$(dirname "$(dirname "$manifest")")"
 
@@ -88,6 +95,10 @@ check_compatibility() {
 
 manager_menu() {
     local title="$1" module="$2"
+    local installer="$REPO_DIR/integrations/wallpaper-manager/install.sh"
+    if [[ "$RELEASE_MATCH" == true ]]; then
+        installer="$RELEASE_PACKAGE/install.sh"
+    fi
     while true; do
         header
 
@@ -103,13 +114,17 @@ manager_menu() {
 
         case "$choice" in
             1)
-                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --apply "$module" || echo "Installation failed."
+                FSPBX_DIR="$FSPBX_DIR" bash "$installer" --apply "$module" || echo "Installation did not complete."
                 ;;
             2)
-                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/wallpaper-manager/install.sh" --dry-run "$module" || echo "Validation failed."
+                FSPBX_DIR="$FSPBX_DIR" bash "$installer" --dry-run "$module" || echo "Validation failed."
                 ;;
             3)
-                check_mod "integrations/wallpaper-manager" || echo "Compatibility check failed."
+                if [[ "$RELEASE_MATCH" == true ]]; then
+                    FSPBX_DIR="$FSPBX_DIR" bash "$installer" --status "$module" || echo "Compatibility check failed."
+                else
+                    check_mod "integrations/wallpaper-manager" || echo "Compatibility check failed."
+                fi
                 ;;
             0)
                 return 0
@@ -130,7 +145,7 @@ menu() {
 
         echo "1) 14IP SMS & MMS Integration"
         echo "2) ClearlyIP Phone Provisioning"
-        echo "3) Install All Available Mods"
+        echo "3) Install All Web Mods"
         echo "4) Check Installed Modifications"
         echo "5) Check FSPBX Compatibility"
         echo "6) Uninstall / Rollback"
@@ -144,17 +159,27 @@ menu() {
 
         case "$choice" in
             1)
-                check_mod "messaging/14ip"
-                echo
-                echo "Installation not yet enabled."
+                if [[ "$RELEASE_MATCH" == true ]]; then
+                    manager_menu "14IP SMS & MMS Integration" 14ip
+                else
+                    check_mod "messaging/14ip"
+                    echo "Automatic installation requires FS PBX v2.3.7."
+                fi
                 ;;
             2)
-                check_mod "provisioning/clearlyip"
-                echo
-                echo "Installation not yet enabled."
+                if [[ "$RELEASE_MATCH" == true ]]; then
+                    manager_menu "ClearlyIP Phone Provisioning" clearlyip
+                else
+                    check_mod "provisioning/clearlyip"
+                    echo "Automatic installation requires FS PBX v2.3.7."
+                fi
                 ;;
             3)
-                echo "Automatic installation not yet enabled."
+                if [[ "$RELEASE_MATCH" == true ]]; then
+                    manager_menu "All Web Mods" all
+                else
+                    echo "Bundled installation requires FS PBX v2.3.7."
+                fi
                 ;;
             4)
                 check_all
@@ -166,7 +191,7 @@ menu() {
                 echo "Automatic rollback not yet enabled."
                 ;;
             7)
-                bash "$REPO_DIR/integrations/mobile-app-self-service/menu.sh"
+                FSPBX_DIR="$FSPBX_DIR" bash "$REPO_DIR/integrations/mobile-app-self-service/menu.sh"
                 ;;
             8)
                 manager_menu "Wallpaper Manager" wallpaper
@@ -188,6 +213,10 @@ menu() {
 }
 
 check_environment
+RELEASE_MATCH=false
+if [[ "$(git -C "$FSPBX_DIR" rev-parse HEAD)" == "$(< "$RELEASE_PACKAGE/base-commit")" ]]; then
+    RELEASE_MATCH=true
+fi
 
 case "${1:-}" in
     --check)

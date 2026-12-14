@@ -1,0 +1,1136 @@
+diff --git a/app/Http/Controllers/FirmwareManagerController.php b/app/Http/Controllers/FirmwareManagerController.php
+new file mode 100644
+index 0000000..3477f09
+--- /dev/null
++++ b/app/Http/Controllers/FirmwareManagerController.php
+@@ -0,0 +1,325 @@
++<?php
++
++namespace App\Http\Controllers;
++
++use App\Services\Auth\PermissionService;
++use App\Services\Firmware\FirmwareCatalog;
++use App\Services\Firmware\ProvisioningFirmwareResolver;
++use App\Services\Wallpaper\WallpaperSyncService;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Facades\Storage;
++use Illuminate\Support\Str;
++use Illuminate\Validation\Rule;
++use Illuminate\Validation\ValidationException;
++use Inertia\Inertia;
++
++class FirmwareManagerController extends Controller
++{
++    private function domain(Request $request): string
++    {
++        $user = $request->user();
++        $permissions = app(PermissionService::class);
++        $domain = (string) $request->session()->get('domain_uuid');
++
++        abort_unless($user && Str::isUuid($domain) &&
++            $permissions->userHasPermission($user, 'domain_all', (string) $user->domain_uuid) &&
++            $permissions->userCanAccessDomain($user, $domain), 403);
++
++        if ($request->isMethod('POST') && $request->input('domain_uuid') !== $domain) {
++            throw ValidationException::withMessages([
++                'domain_uuid' => 'The active domain changed. Reopen Firmware Manager and try again.',
++            ]);
++        }
++
++        return $domain;
++    }
++
++    private function templates()
++    {
++        return DB::table('provisioning_templates')->select('vendor', 'name')
++            ->distinct()->orderBy('vendor')->orderBy('name');
++    }
++
++    private function devices(string $domain)
++    {
++        return DB::table('v_devices as d')
++            ->leftJoin('provisioning_templates as p', 'd.device_template_uuid', '=', 'p.template_uuid')
++            ->leftJoin('phone_firmware_overrides as o', function ($join) {
++                $join->on('d.device_uuid', '=', 'o.device_uuid')->on('d.domain_uuid', '=', 'o.domain_uuid');
++            })
++            ->where('d.domain_uuid', $domain)
++            ->select(
++                'd.device_uuid', 'd.device_label', 'd.device_address', 'd.device_vendor',
++                'd.device_model', 'd.device_firmware_version', 'd.device_provisioned_agent',
++                'd.device_provisioned_date', 'p.vendor as template_vendor', 'p.name as template_name',
++                'o.release_id'
++            );
++    }
++
++    private function phone(object $device): array
++    {
++        $vendor = strtolower((string) $device->device_vendor);
++        $configured = FirmwareCatalog::model((string) $device->device_model);
++        [$reported, $version] = ProvisioningFirmwareResolver::reportedPhone(
++            $vendor, (string) $device->device_provisioned_agent
++        );
++        $model = $reported ?: $configured;
++        $problem = match (true) {
++            $reported !== '' && $configured !== '' && $reported !== $configured => 'Configured and reported models differ',
++            $model === '' => 'Model unknown',
++            !ProvisioningFirmwareResolver::supportsTemplate(
++                $vendor, (string) $device->template_vendor, (string) $device->template_name
++            ) => 'Firmware updates unavailable for this template',
++            default => null,
++        };
++
++        return [
++            'id' => $device->device_uuid,
++            'label' => $device->device_label,
++            'mac' => $device->device_address,
++            'vendor' => $vendor,
++            'model' => $model,
++            'firmware' => $version ?: $device->device_firmware_version,
++            'reported_at' => $device->device_provisioned_date,
++            'release_id' => $device->release_id,
++            'problem' => $problem,
++        ];
++    }
++
++    private function compatible(array $phone, object $release): bool
++    {
++        return !$phone['problem'] && $phone['vendor'] === $release->vendor &&
++            in_array($phone['model'], FirmwareCatalog::models($release), true) &&
++            str_ends_with(strtolower($release->filename), '.rom');
++    }
++
++    public function index(Request $request)
++    {
++        $domain = $this->domain($request);
++        $releases = FirmwareCatalog::visibleReleases($domain)->orderByDesc('id')->get();
++        $devices = $this->devices($domain)->orderBy('d.device_label')->orderBy('d.device_address')->get();
++
++        return Inertia::render('FirmwareManager', [
++            'domain' => $domain,
++            'domainName' => $request->session()->get('domain_name'),
++            'devices' => $devices->map(function ($device) use ($releases) {
++                $phone = $this->phone($device);
++                $phone['available'] = $releases->filter(fn ($release) => $this->compatible($phone, $release))
++                    ->pluck('id')->values();
++                return $phone;
++            }),
++            'releases' => $releases->map(fn ($release) => [
++                'id' => $release->id,
++                'vendor' => $release->vendor,
++                'version' => $release->version,
++                'models' => FirmwareCatalog::models($release),
++                'custom' => $release->domain_uuid !== null,
++                'source' => $release->source_url,
++                'download' => route('firmware-manager.download', [
++                    'sha256' => $release->sha256, 'filename' => $release->filename,
++                ]),
++            ]),
++            'templates' => $this->templates()->get()->groupBy('vendor')->map(fn ($templates) => $templates->pluck('name')),
++            'sources' => config('phone-firmware-sources', []),
++            'bulkUrl' => route('firmware-manager.bulk'),
++            'assignUrl' => route('firmware-manager.assign'),
++            'uploadUrl' => route('firmware-manager.upload'),
++            'status' => $request->session()->get('firmware_status'),
++        ]);
++    }
++
++    public function upload(Request $request)
++    {
++        $domain = $this->domain($request);
++        $data = $request->validate([
++            'vendor' => ['required', 'string', Rule::in($this->templates()->get()->pluck('vendor')->unique()->all())],
++            'version' => 'required|string|max:80',
++            'models' => 'required|string|max:2000',
++            'source_url' => 'nullable|url:https|max:2048',
++            'firmware' => 'required|file|min:1|max:524288',
++        ]);
++        $models = array_values(array_unique(array_map(
++            [FirmwareCatalog::class, 'model'],
++            preg_split('/[,\r\n]+/', $data['models'], -1, PREG_SPLIT_NO_EMPTY)
++        )));
++        if (!$models || count($models) > 100 || array_filter(
++            $models, fn ($model) => !preg_match('/\A[A-Z0-9][A-Z0-9 ._+-]{0,49}\z/', $model)
++        )) {
++            throw ValidationException::withMessages(['models' => 'Enter up to 100 valid, exact models.']);
++        }
++
++        $file = $request->file('firmware');
++        $filename = preg_replace('/[^A-Za-z0-9._-]/', '_', $file->getClientOriginalName());
++        if (!preg_match('/\A[A-Za-z0-9][A-Za-z0-9._-]{0,149}\z/', $filename)) {
++            throw ValidationException::withMessages(['firmware' => 'Use a valid firmware filename.']);
++        }
++
++        DB::table('phone_firmware_releases')->insert([
++            'domain_uuid' => $domain,
++            'vendor' => $data['vendor'],
++            'version' => $data['version'],
++            'models' => json_encode($models, JSON_THROW_ON_ERROR),
++            'filename' => $filename,
++            'sha256' => FirmwareCatalog::store($file),
++            'source_url' => $data['source_url'] ?? null,
++            'created_at' => now(),
++            'updated_at' => now(),
++        ]);
++
++        return back()->with('firmware_status', 'Custom release added to this domain.');
++    }
++
++    public function assign(Request $request)
++    {
++        $domain = $this->domain($request);
++        $data = $request->validate([
++            'device_uuid' => 'required|uuid',
++            'release_id' => 'nullable|integer',
++            'update_now' => 'required|boolean',
++        ]);
++        $device = $this->devices($domain)->where('d.device_uuid', $data['device_uuid'])->first();
++        abort_unless($device, 404);
++
++        $key = ['device_uuid' => $device->device_uuid, 'domain_uuid' => $domain];
++        $releaseId = $data['release_id'] ?? null;
++        if ($releaseId === null) {
++            DB::table('phone_firmware_overrides')->where($key)->delete();
++            return back()->with('firmware_status', 'Target version cleared.');
++        }
++
++        $phone = $this->phone($device);
++        $release = FirmwareCatalog::visibleReleases($domain)->find($releaseId);
++        if (!$release || !$this->compatible($phone, $release) ||
++            !Storage::disk('local')->exists(FirmwareCatalog::artifact($release->sha256))
++        ) {
++            throw ValidationException::withMessages(['release_id' => 'Choose an available release for this phone model.']);
++        }
++
++        DB::table('phone_firmware_overrides')->upsert(
++            [$key + ['model' => $phone['model'], 'release_id' => $release->id]],
++            ['device_uuid'], ['domain_uuid', 'model', 'release_id']
++        );
++
++        if (!$data['update_now']) {
++            return back()->with('firmware_status', 'Target saved. The phone will receive it on its next provisioning request.');
++        }
++
++        try {
++            $status = app(WallpaperSyncService::class)->synchronize($device->device_uuid, $domain)['status'];
++        } catch (\Throwable $e) {
++            report($e);
++            $status = 'failed';
++        }
++
++        $message = match ($status) {
++            'queued' => 'Target saved and a provisioning request queued. Watch the reported version for confirmation.',
++            'not_registered', 'no_line' => 'Target saved. The phone is unavailable for a remote request and will receive the target when it next provisions.',
++            'ambiguous' => 'Target saved. Multiple registrations match this line, so the update request was skipped.',
++            default => 'Target saved. A remote request could not be sent. Start provisioning from the phone.',
++        };
++
++        return back()->with('firmware_status', $message);
++    }
++
++    public function bulk(Request $request)
++    {
++        $domain = $this->domain($request);
++        $data = $request->validate([
++            'action' => 'required|in:configure,update,reboot',
++            'device_uuids' => 'required|array|min:1',
++            'device_uuids.*' => 'required|uuid|distinct',
++            'release_id' => 'required_unless:action,reboot|nullable|integer',
++        ]);
++
++        $devices = $this->devices($domain)->whereIn('d.device_uuid', $data['device_uuids'])->get();
++        abort_unless($devices->count() === count($data['device_uuids']), 404);
++
++        $saved = 0;
++        $incompatible = 0;
++        $action = $data['action'];
++        if ($action !== 'reboot') {
++            $release = FirmwareCatalog::visibleReleases($domain)->find($data['release_id']);
++            if (!$release || !Storage::disk('local')->exists(FirmwareCatalog::artifact($release->sha256))) {
++                throw ValidationException::withMessages(['release_id' => 'Choose an available firmware release.']);
++            }
++
++            $assignments = $devices->map(fn ($device) => $this->phone($device))
++                ->filter(fn ($phone) => $this->compatible($phone, $release))
++                ->map(fn ($phone) => [
++                    'device_uuid' => $phone['id'],
++                    'domain_uuid' => $domain,
++                    'model' => $phone['model'],
++                    'release_id' => $release->id,
++                ])->values();
++
++            $saved = $assignments->count();
++            $incompatible = $devices->count() - $saved;
++            if (!$saved) {
++                throw ValidationException::withMessages(['release_id' => 'The release does not match any selected device.']);
++            }
++
++            DB::transaction(function () use ($assignments) {
++                foreach ($assignments->chunk(500) as $batch) {
++                    DB::table('phone_firmware_overrides')->upsert(
++                        $batch->all(), ['device_uuid'], ['domain_uuid', 'model', 'release_id']
++                    );
++                }
++            });
++
++            $deviceUuids = $assignments->pluck('device_uuid')->all();
++        } else {
++            $deviceUuids = $devices->pluck('device_uuid')->all();
++        }
++
++        $messages = [];
++        if ($saved) {
++            $messages[] = "Target saved for {$saved} " . Str::plural('device', $saved) . '.';
++        }
++        if ($incompatible) {
++            $messages[] = "{$incompatible} incompatible " . Str::plural('device', $incompatible) . ' skipped.';
++        }
++
++        if ($action === 'configure') {
++            $messages[] = 'The phones will receive the target when they next provision, such as at startup.';
++        } else {
++            try {
++                $result = app(WallpaperSyncService::class)->dispatch(
++                    $deviceUuids, $domain, $action === 'reboot' ? 'reboot' : 'provision'
++                );
++                $label = $action === 'reboot' ? 'Reboot' : 'Update';
++                $messages[] = "{$label} requests queued for {$result['queued']} of " . count($deviceUuids) . ' devices.';
++                foreach ([
++                    'no_line' => 'no provisioned line',
++                    'not_registered' => 'offline or unregistered',
++                    'ambiguous' => 'ambiguous registration',
++                    'unsupported' => 'unsupported remote action',
++                ] as $key => $reason) {
++                    if ($result[$key]) {
++                        $messages[] = "{$result[$key]} skipped ({$reason}).";
++                    }
++                }
++            } catch (\Throwable $e) {
++                report($e);
++                $messages[] = 'Remote requests could not be confirmed.';
++            }
++        }
++
++        return back()->with('firmware_status', implode(' ', $messages));
++    }
++
++    public function download(string $sha256, string $filename)
++    {
++        abort_unless(DB::table('phone_firmware_releases')->where('sha256', $sha256)
++            ->where('filename', $filename)->exists(), 404);
++
++        $path = Storage::disk('local')->path(FirmwareCatalog::artifact($sha256));
++        abort_unless(is_readable($path) && is_file($path), 404);
++
++        return response()->download($path, $filename, [
++            'Content-Type' => 'application/octet-stream',
++            'X-Content-Type-Options' => 'nosniff',
++            'Cache-Control' => 'private, max-age=31536000, immutable',
++        ]);
++    }
++}
+diff --git a/app/Http/Controllers/ProvisioningController.php b/app/Http/Controllers/ProvisioningController.php
+index 3439e46..43e1f0d 100644
+--- a/app/Http/Controllers/ProvisioningController.php
++++ b/app/Http/Controllers/ProvisioningController.php
+@@ -403,2 +403,14 @@ class ProvisioningController extends Controller
+         try {
++            // FSPBX_FIRMWARE_MANAGER_PROVISION_V1
++            if (($vars['flavor'] ?? '') === 'mac.cfg') {
++                try {
++                    $vars['settings'] = app(
++                        \App\Services\Firmware\ProvisioningFirmwareResolver::class
++                    )->resolve($device, $tpl, (string) $request->userAgent(), $vars['settings'] ?? []);
++                } catch (\Throwable $e) {
++                    report($e);
++                }
++            }
++            // FSPBX_FIRMWARE_MANAGER_PROVISION_V1_END
++
+             provisioning_debug('ProvisioningController: rendering provisioning template', [
+diff --git a/app/Providers/AppServiceProvider.php b/app/Providers/AppServiceProvider.php
+index 52c51ce..1a9560c 100644
+--- a/app/Providers/AppServiceProvider.php
++++ b/app/Providers/AppServiceProvider.php
+@@ -99,2 +99,11 @@ class AppServiceProvider extends ServiceProvider
+ 
++        // FSPBX_FIRMWARE_MENU_V1
++        $this->app->make(\App\Support\ModuleMenuItems::class)
++            ->addToAdvanced(
++                'Firmware Manager',
++                '/firmware-manager',
++                'domain_all'
++            );
++        // FSPBX_FIRMWARE_MENU_V1_END
++
+         Vite::useHotFile(storage_path('vite.hot')) // Customize the "hot" file...
+diff --git a/app/Services/Firmware/FirmwareCatalog.php b/app/Services/Firmware/FirmwareCatalog.php
+new file mode 100644
+index 0000000..5469498
+--- /dev/null
++++ b/app/Services/Firmware/FirmwareCatalog.php
+@@ -0,0 +1,70 @@
++<?php
++
++namespace App\Services\Firmware;
++
++use Illuminate\Http\UploadedFile;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Facades\Storage;
++use RuntimeException;
++
++class FirmwareCatalog
++{
++    public static function visibleReleases(string $domainUuid)
++    {
++        return DB::table('phone_firmware_releases')->where(function ($query) use ($domainUuid) {
++            $query->whereNull('domain_uuid')->orWhere('domain_uuid', $domainUuid);
++        });
++    }
++
++    public static function artifact(string $sha256): string
++    {
++        return 'phone-firmware/' . $sha256;
++    }
++
++    public static function store(UploadedFile $file): string
++    {
++        $sha256 = hash_file('sha256', $file->getPathname());
++
++        if ($sha256 === false) {
++            throw new RuntimeException('Unable to hash the firmware upload.');
++        }
++
++        $artifact = self::artifact($sha256);
++        $disk = Storage::disk('local');
++        $path = $disk->path($artifact);
++
++        if (!is_file($path)) {
++            $disk->makeDirectory(dirname($artifact));
++            $temporary = tempnam(dirname($path), 'upload-');
++
++            if ($temporary === false) {
++                throw new RuntimeException('Unable to stage the firmware upload.');
++            }
++
++            try {
++                if (!copy($file->getPathname(), $temporary) ||
++                    hash_file('sha256', $temporary) !== $sha256 ||
++                    !rename($temporary, $path)
++                ) {
++                    throw new RuntimeException('Unable to store the firmware upload.');
++                }
++            } finally {
++                if (is_file($temporary)) {
++                    unlink($temporary);
++                }
++            }
++        }
++
++        return $sha256;
++    }
++
++    public static function model(string $value): string
++    {
++        return strtoupper(preg_replace('/^SIP-/i', '', trim($value)));
++    }
++
++    public static function models(object $release): array
++    {
++        return json_decode($release->models, true, flags: JSON_THROW_ON_ERROR);
++    }
++}
+diff --git a/app/Services/Firmware/ProvisioningFirmwareResolver.php b/app/Services/Firmware/ProvisioningFirmwareResolver.php
+new file mode 100644
+index 0000000..90e2952
+--- /dev/null
++++ b/app/Services/Firmware/ProvisioningFirmwareResolver.php
+@@ -0,0 +1,94 @@
++<?php
++
++namespace App\Services\Firmware;
++
++use App\Models\Devices;
++use App\Models\ProvisioningTemplate;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Facades\Storage;
++
++class ProvisioningFirmwareResolver
++{
++    public const YEALINK_TEMPLATES = [
++        't3', 't4', 't4w', 't5', 't7', 't7w', 't8', 't8w', 'yealink_t5_corrected',
++    ];
++
++    public static function reportedPhone(string $vendor, string $agent): array
++    {
++        $pattern = match ($vendor) {
++            'yealink' => '/\bYealink\s+(?:SIP-)?(T\d{2}[A-Z]*)(?=\s|\/|$)(?:\s+(\d+(?:\.\d+)+))?/i',
++            'clearlyip' => '/\bClearlyIP\s+(CIP-?\d+V\d+)\s+([\d.]+[A-Z0-9]*)/i',
++            'grandstream' => '/\bGrandstream\s+Model\s+HW\s+([A-Z0-9-]+)\s+.*?\bSW\s+([\d.]+)/i',
++            default => null,
++        };
++
++        if ($pattern && preg_match($pattern, $agent, $match)) {
++            return [FirmwareCatalog::model($match[1]), $match[2] ?? null];
++        }
++
++        return ['', null];
++    }
++
++    public static function supportsTemplate(string $vendor, string $templateVendor, string $template): bool
++    {
++        return strtolower($vendor) === 'yealink' &&
++            strtolower($templateVendor) === 'yealink' &&
++            in_array(strtolower($template), self::YEALINK_TEMPLATES, true);
++    }
++
++    public function resolve(
++        Devices $device,
++        ProvisioningTemplate $template,
++        string $agent,
++        array $settings
++    ): array {
++        if (!self::supportsTemplate(
++            (string) $device->device_vendor,
++            (string) $template->vendor,
++            (string) $template->name
++        )) {
++            return $settings;
++        }
++
++        $configured = FirmwareCatalog::model((string) $device->device_model);
++        [$reported] = self::reportedPhone('yealink', $agent);
++        if ($reported !== '' && $configured !== '' && $reported !== $configured) {
++            return $settings;
++        }
++
++        $model = $reported ?: $configured;
++        if ($model === '') {
++            return $settings;
++        }
++
++        $override = DB::table('phone_firmware_overrides')
++            ->where('device_uuid', $device->device_uuid)
++            ->where('domain_uuid', $device->domain_uuid)
++            ->first();
++
++        if (!$override || $override->model !== $model) {
++            return $settings;
++        }
++
++        $release = FirmwareCatalog::visibleReleases((string) $device->domain_uuid)
++            ->find($override->release_id);
++
++        if (!$release || $release->vendor !== 'yealink' ||
++            !in_array($model, FirmwareCatalog::models($release), true) ||
++            !str_ends_with(strtolower($release->filename), '.rom') ||
++            !Storage::disk('local')->exists(FirmwareCatalog::artifact($release->sha256))
++        ) {
++            return $settings;
++        }
++
++        $base = rtrim(config('app.url'), '/');
++        if (filter_var($base, FILTER_VALIDATE_URL) && parse_url($base, PHP_URL_SCHEME) === 'https') {
++            $settings['yealink_firmware_t46u'] = $base . route('firmware-manager.download', [
++                'sha256' => $release->sha256,
++                'filename' => $release->filename,
++            ], false);
++        }
++
++        return $settings;
++    }
++}
+diff --git a/config/phone-firmware-sources.php b/config/phone-firmware-sources.php
+new file mode 100644
+index 0000000..17823f6
+--- /dev/null
++++ b/config/phone-firmware-sources.php
+@@ -0,0 +1,17 @@
++<?php
++
++return [
++    'algo' => 'https://www.algosolutions.com/firmware-downloads/',
++    'cisco' => 'https://www.cisco.com/c/en/us/support/collaboration-endpoints/small-business-spa500-series-ip-phones/products-release-notes-list.tab2.html',
++    'clearlyip' => 'https://kb.clearlyip.com/phones/Releases.html',
++    'dinstar' => 'https://www.dinstar.com/resource-center/download/firmware/',
++    'fanvil' => 'https://www.fanvil.com/service/doc/file/index.html',
++    'grandstream' => 'https://www.grandstream.com/support/firmware',
++    'htek' => 'https://www.htek.com/product-list/eol-products/uc926/',
++    'poly' => 'https://support.hp.com/us-en/poly',
++    'polycom' => 'https://support.hp.com/us-en/poly',
++    'sangoma' => 'https://sangomakb.atlassian.net/wiki/spaces/Phones/overview',
++    'snom' => 'https://www.snom.com/en/support/firmware/',
++    'synway' => 'https://wiki.synway.net/index.php?title=Main_Page',
++    'yealink' => 'https://support.yealink.com/',
++];
+diff --git a/database/migrations/2026_12_12_100001_create_firmware_catalog.php b/database/migrations/2026_12_12_100001_create_firmware_catalog.php
+new file mode 100644
+index 0000000..2fab8d7
+--- /dev/null
++++ b/database/migrations/2026_12_12_100001_create_firmware_catalog.php
+@@ -0,0 +1,43 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration {
++    public function up(): void
++    {
++        Schema::create('phone_firmware_releases', function (Blueprint $table) {
++            $table->id();
++            $table->string('vendor', 50);
++            $table->string('version', 80);
++            $table->json('models');
++            $table->string('filename', 150);
++            $table->char('sha256', 64);
++            $table->string('source_url', 2048)->nullable();
++            $table->timestamps();
++            $table->index(['sha256', 'filename']);
++        });
++
++        Schema::create('phone_firmware_defaults', function (Blueprint $table) {
++            $table->string('vendor', 50);
++            $table->string('model', 50);
++            $table->foreignId('release_id')->constrained('phone_firmware_releases');
++            $table->primary(['vendor', 'model']);
++        });
++
++        Schema::create('phone_firmware_overrides', function (Blueprint $table) {
++            $table->uuid('device_uuid')->primary();
++            $table->uuid('domain_uuid');
++            $table->string('model', 50);
++            $table->foreignId('release_id')->constrained('phone_firmware_releases');
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::dropIfExists('phone_firmware_overrides');
++        Schema::dropIfExists('phone_firmware_defaults');
++        Schema::dropIfExists('phone_firmware_releases');
++    }
++};
+diff --git a/database/migrations/2026_12_12_100002_scope_custom_firmware_to_domains.php b/database/migrations/2026_12_12_100002_scope_custom_firmware_to_domains.php
+new file mode 100644
+index 0000000..13e2255
+--- /dev/null
++++ b/database/migrations/2026_12_12_100002_scope_custom_firmware_to_domains.php
+@@ -0,0 +1,21 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration {
++    public function up(): void
++    {
++        Schema::table('phone_firmware_releases', function (Blueprint $table) {
++            $table->uuid('domain_uuid')->nullable()->index();
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::table('phone_firmware_releases', function (Blueprint $table) {
++            $table->dropColumn('domain_uuid');
++        });
++    }
++};
+diff --git a/resources/js/Pages/FirmwareManager.vue b/resources/js/Pages/FirmwareManager.vue
+new file mode 100644
+index 0000000..c346861
+--- /dev/null
++++ b/resources/js/Pages/FirmwareManager.vue
+@@ -0,0 +1,319 @@
++<script setup>
++import MainLayout from '../Layouts/MainLayout.vue'
++import { Head, router, useForm } from '@inertiajs/vue3'
++import { computed, ref, watch } from 'vue'
++
++const props = defineProps({
++    domain: String,
++    domainName: String,
++    devices: Array,
++    releases: Array,
++    templates: Object,
++    sources: Object,
++    bulkUrl: String,
++    assignUrl: String,
++    uploadUrl: String,
++    status: String,
++})
++
++const targets = ref({})
++const pending = ref(null)
++const assignmentError = ref('')
++const selected = ref([])
++const bulkTarget = ref('')
++const selection = computed(() => {
++    const ids = new Set(selected.value)
++    return props.devices.filter(device => ids.has(device.id))
++})
++const allSelected = computed(() => props.devices.length > 0 && selection.value.length === props.devices.length)
++const releaseCounts = computed(() => {
++    const counts = new Map()
++    for (const device of selection.value) {
++        for (const id of device.available) {
++            counts.set(id, (counts.get(id) ?? 0) + 1)
++        }
++    }
++    return counts
++})
++const bulkReleases = computed(() => props.releases.filter(release => releaseCounts.value.has(release.id)))
++const compatibleCount = computed(() => releaseCounts.value.get(bulkTarget.value) ?? 0)
++
++watch(() => props.domain, () => {
++    selected.value = []
++    bulkTarget.value = ''
++    assignmentError.value = ''
++})
++
++watch(compatibleCount, count => {
++    if (!count) bulkTarget.value = ''
++})
++
++function selectAll(checked) {
++    selected.value = checked ? props.devices.map(device => device.id) : []
++}
++
++function bulk(action) {
++    const count = selection.value.length
++    if (action === 'reboot' && !window.confirm(
++        count === 1 ? 'Request a reboot for the selected phone now?' : 'Request a reboot for ' + count + ' selected phones now?'
++    )) return
++
++    pending.value = 'bulk'
++    assignmentError.value = ''
++    router.post(props.bulkUrl, {
++        domain_uuid: props.domain,
++        action,
++        device_uuids: selection.value.map(device => device.id),
++        release_id: action === 'reboot' ? null : bulkTarget.value,
++    }, {
++        preserveScroll: true,
++        onError: errors => { assignmentError.value = Object.values(errors)[0] },
++        onFinish: () => { pending.value = null },
++    })
++}
++
++const releaseById = computed(() => new Map(props.releases.map(release => [release.id, release])))
++
++watch(() => props.devices, devices => {
++    targets.value = Object.fromEntries(devices.map(device => [device.id, device.release_id ?? '']))
++    selected.value = selected.value.filter(id => Object.hasOwn(targets.value, id))
++}, { immediate: true })
++
++function assign(device, updateNow) {
++    pending.value = device.id
++    assignmentError.value = ''
++
++    router.post(props.assignUrl, {
++        domain_uuid: props.domain,
++        device_uuid: device.id,
++        release_id: targets.value[device.id] || null,
++        update_now: updateNow,
++    }, {
++        preserveScroll: true,
++        onError: errors => { assignmentError.value = Object.values(errors)[0] },
++        onFinish: () => { pending.value = null },
++    })
++}
++
++const upload = useForm({
++    domain_uuid: props.domain,
++    vendor: '',
++    version: '',
++    models: '',
++    source_url: '',
++    firmware: null,
++})
++const fileInput = ref(null)
++
++watch(() => props.domain, domain => {
++    upload.reset()
++    upload.clearErrors()
++    upload.domain_uuid = domain
++    if (fileInput.value) fileInput.value.value = ''
++})
++
++function uploadRelease() {
++    upload.post(props.uploadUrl, {
++        forceFormData: true,
++        preserveScroll: true,
++        onSuccess: () => {
++            upload.reset('vendor', 'version', 'models', 'source_url', 'firmware')
++            fileInput.value.value = ''
++        },
++    })
++}
++</script>
++
++<template>
++    <Head title="Firmware Manager" />
++    <MainLayout />
++
++    <main class="m-4 space-y-4">
++        <div>
++            <h1 class="text-2xl font-semibold text-gray-900">Firmware Manager</h1>
++            <p class="text-sm text-gray-500">{{ domainName }}</p>
++        </div>
++
++        <p v-if="status && !assignmentError" role="status" class="rounded-md bg-blue-50 p-3 text-sm text-blue-900">
++            {{ status }}
++        </p>
++        <p v-if="assignmentError" role="alert" class="rounded-md bg-red-50 p-3 text-sm text-red-800">
++            {{ assignmentError }}
++        </p>
++
++        <section class="space-y-3 rounded-lg border bg-white p-4 shadow-sm">
++            <div>
++                <h2 class="text-lg font-semibold">Devices in this domain</h2>
++                <p class="text-sm text-gray-600">
++                    Choose a target version and select Request update to send a provisioning request.
++                    Save target stages it for the phone’s next provisioning request.
++                    A firmware update may restart the phone.
++                </p>
++            </div>
++            <div class="flex flex-wrap items-center gap-3 rounded-md border bg-gray-50 p-3 text-sm">
++                <label class="flex items-center gap-2 font-medium">
++                    <input type="checkbox"
++                           :checked="allSelected"
++                           :indeterminate="selection.length > 0 && !allSelected"
++                           :disabled="pending !== null || !devices.length"
++                           @change="selectAll($event.target.checked)">
++                    Select all
++                </label>
++                <span class="text-gray-600">{{ selection.length }} selected</span>
++                <select v-model="bulkTarget" aria-label="Bulk target firmware"
++                        :disabled="pending !== null || !bulkReleases.length"
++                        class="rounded-md border-gray-300 text-sm">
++                    <option value="">Choose target version</option>
++                    <option v-for="release in bulkReleases" :key="release.id" :value="release.id">
++                        {{ release.vendor }} {{ release.version }}{{ release.custom ? ' (Custom)' : '' }}
++                    </option>
++                </select>
++                <span v-if="bulkTarget" class="text-gray-600">
++                    Compatible with {{ compatibleCount }} of {{ selection.length }} selected
++                </span>
++                <button type="button" class="rounded-md border bg-white px-3 py-2 disabled:opacity-50"
++                        :disabled="pending !== null || !compatibleCount" @click="bulk('configure')">
++                    Configure only
++                </button>
++                <button type="button" class="rounded-md bg-indigo-600 px-3 py-2 text-white disabled:opacity-50"
++                        :disabled="pending !== null || !compatibleCount" @click="bulk('update')">
++                    Update now
++                </button>
++                <button type="button" class="rounded-md border border-red-300 bg-white px-3 py-2 text-red-800 disabled:opacity-50"
++                        :disabled="pending !== null || !selection.length" @click="bulk('reboot')">
++                    Reboot now
++                </button>
++            </div>
++            <div class="overflow-x-auto">
++                <table class="w-full text-left text-sm">
++                    <thead class="border-b text-gray-700">
++                        <tr>
++                            <th scope="col" class="p-2">Device</th>
++                            <th scope="col" class="p-2">Model</th>
++                            <th scope="col" class="p-2">Last reported version</th>
++                            <th scope="col" class="p-2">Target version</th>
++                            <th scope="col" class="p-2">Actions</th>
++                        </tr>
++                    </thead>
++                    <tbody>
++                        <tr v-for="device in devices" :key="device.id" class="border-b last:border-0">
++                            <td class="p-2">
++                                <label class="flex items-center gap-2">
++                                    <input v-model="selected" type="checkbox" :value="device.id" :disabled="pending !== null">
++                                    <span>
++                                        <span class="block font-medium">{{ device.label || device.mac || 'Unnamed device' }}</span>
++                                        <span v-if="device.label" class="block text-gray-500">{{ device.mac }}</span>
++                                    </span>
++                                </label>
++                            </td>
++                            <td class="p-2">
++                                {{ device.model || 'Unknown' }}
++                                <div class="capitalize text-gray-500">{{ device.vendor }}</div>
++                            </td>
++                            <td class="p-2">
++                                {{ device.firmware || 'Unknown' }}
++                                <div v-if="device.reported_at" class="text-xs text-gray-500">{{ device.reported_at }}</div>
++                            </td>
++                            <td class="p-2">
++                                <select v-if="device.available.length || device.release_id"
++                                        v-model="targets[device.id]"
++                                        :aria-label="'Target firmware for ' + (device.label || device.mac)"
++                                        :disabled="pending !== null"
++                                        class="rounded-md border-gray-300 text-sm">
++                                    <option value="">No target</option>
++                                    <option v-if="device.release_id && !device.available.includes(device.release_id)"
++                                            :value="device.release_id" disabled>
++                                        Saved release unavailable
++                                    </option>
++                                    <option v-for="id in device.available" :key="id" :value="id">
++                                        {{ releaseById.get(id).version }}{{ releaseById.get(id).custom ? ' (Custom)' : '' }}
++                                    </option>
++                                </select>
++                                <p v-else class="text-gray-500">{{ device.problem || 'No compatible release in the catalog' }}</p>
++                            </td>
++                            <td class="p-2">
++                                <div v-if="device.available.length || device.release_id" class="flex flex-wrap gap-2">
++                                    <button type="button" class="rounded-md border px-3 py-2 disabled:opacity-50"
++                                            :disabled="pending !== null || targets[device.id] === (device.release_id ?? '')"
++                                            @click="assign(device, false)">
++                                        Save target
++                                    </button>
++                                    <button type="button" class="rounded-md bg-indigo-600 px-3 py-2 text-white disabled:opacity-50"
++                                            :disabled="pending !== null || !device.available.includes(targets[device.id])"
++                                            @click="assign(device, true)">
++                                        Request update
++                                    </button>
++                                </div>
++                            </td>
++                        </tr>
++                        <tr v-if="!devices.length">
++                            <td colspan="5" class="p-2 text-gray-500">No devices are configured in this domain.</td>
++                        </tr>
++                    </tbody>
++                </table>
++            </div>
++        </section>
++
++        <section class="space-y-3 rounded-lg border bg-white p-4 shadow-sm">
++            <h2 class="text-lg font-semibold">Release catalog</h2>
++            <ul v-if="releases.length" class="divide-y text-sm">
++                <li v-for="release in releases" :key="release.id" class="flex flex-wrap items-center justify-between gap-2 py-2">
++                    <div>
++                        <strong class="capitalize">{{ release.vendor }} {{ release.version }}</strong>
++                        <span v-if="release.custom" class="ml-2 text-gray-500">Custom</span>
++                        <p class="text-gray-600">{{ release.models.join(', ') }}</p>
++                    </div>
++                    <div class="flex gap-4">
++                        <a v-if="release.source" :href="release.source" class="text-indigo-700">Source</a>
++                        <a :href="release.download" class="text-indigo-700">Download</a>
++                    </div>
++                </li>
++            </ul>
++            <p v-else class="text-sm text-gray-500">No firmware releases are available.</p>
++
++            <details class="rounded-md border p-3">
++                <summary class="cursor-pointer font-medium">Upload custom firmware for this domain</summary>
++                <p class="my-2 text-sm text-gray-600">Firmware files are served through public download links.</p>
++                <form class="grid gap-3 md:grid-cols-2" @submit.prevent="uploadRelease">
++                    <label class="grid gap-1 text-sm">Manufacturer
++                        <select v-model="upload.vendor" class="rounded-md border-gray-300" required>
++                            <option value="" disabled>Select manufacturer</option>
++                            <option v-for="vendor in Object.keys(templates)" :key="vendor" :value="vendor">{{ vendor }}</option>
++                        </select>
++                    </label>
++                    <label class="grid gap-1 text-sm">Version
++                        <input v-model="upload.version" maxlength="80" class="rounded-md border-gray-300" required>
++                    </label>
++                    <label class="grid gap-1 text-sm">Compatible models
++                        <input v-model="upload.models" maxlength="2000" placeholder="T73W, T74W" class="rounded-md border-gray-300" required>
++                    </label>
++                    <label class="grid gap-1 text-sm">Source URL (optional)
++                        <input v-model="upload.source_url" type="url" maxlength="2048" class="rounded-md border-gray-300">
++                    </label>
++                    <label class="grid gap-1 text-sm">Firmware file
++                        <input ref="fileInput" type="file" required @change="upload.firmware = $event.target.files[0] ?? null">
++                    </label>
++                    <div class="flex items-end">
++                        <button type="submit" :disabled="upload.processing" class="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white disabled:opacity-50">
++                            {{ upload.processing ? 'Uploading…' : 'Upload release' }}
++                        </button>
++                    </div>
++                    <progress v-if="upload.progress" max="100" :value="upload.progress.percentage">Upload progress</progress>
++                    <ul v-if="upload.hasErrors" role="alert" class="text-sm text-red-800 md:col-span-2">
++                        <li v-for="(message, field) in upload.errors" :key="field">{{ message }}</li>
++                    </ul>
++                </form>
++            </details>
++            <details class="rounded-md border p-3">
++                <summary class="cursor-pointer font-medium">Manufacturer firmware sources</summary>
++                <ul class="mt-2 space-y-2 text-sm">
++                    <li v-for="(names, vendor) in templates" :key="vendor">
++                        <a v-if="sources[vendor]" :href="sources[vendor]" class="capitalize text-indigo-700">{{ vendor }}</a>
++                        <strong v-else class="capitalize">{{ vendor }}</strong>
++                        <span class="ml-2 text-gray-600">{{ names.join(', ') }}</span>
++                    </li>
++                </ul>
++            </details>
++        </section>
++    </main>
++</template>
+diff --git a/resources/views/firmware-manager/index.blade.php b/resources/views/firmware-manager/index.blade.php
+new file mode 100644
+index 0000000..5effc54
+--- /dev/null
++++ b/resources/views/firmware-manager/index.blade.php
+@@ -0,0 +1,132 @@
++<!doctype html>
++<html lang="en">
++<head>
++    <meta charset="utf-8">
++    <meta name="viewport" content="width=device-width, initial-scale=1">
++    <title>Firmware Manager</title>
++    <style>
++        body { font: 16px/1.5 system-ui, sans-serif; color: #172033; background: #f4f6fa; margin: 0; }
++        main { max-width: 68rem; padding: 1.5rem; margin: auto; }
++        section { background: white; border: 1px solid #d8deea; border-radius: .5rem; margin: 1rem 0; padding: 1.25rem; overflow-x: auto; }
++        h1, h2 { margin-top: 0; }
++        form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1rem; align-items: end; }
++        label { display: grid; gap: .25rem; }
++        input, select, button { font: inherit; box-sizing: border-box; min-width: 0; padding: .5rem; border: 1px solid #a1abc0; border-radius: .25rem; }
++        button { background: #28488b; color: white; cursor: pointer; }
++        a { color: #244989; }
++        table { border-collapse: collapse; width: 100%; text-align: left; }
++        th, td { border-bottom: 1px solid #d8deea; padding: .5rem; vertical-align: top; }
++        .errors { color: #a32222; }
++    </style>
++</head>
++<body>
++<main>
++    <a href="/wallpaper-manager">Wallpaper Manager</a>
++    <h1>Firmware Manager</h1>
++
++    @if (session('firmware_status'))
++        <p role="status">{{ session('firmware_status') }}</p>
++    @endif
++    @if ($errors->any())
++        <ul class="errors" role="alert">
++            @foreach ($errors->all() as $error)
++                <li>{{ $error }}</li>
++            @endforeach
++        </ul>
++    @endif
++
++    <section>
++        <h2>Upload a release</h2>
++        <p>One file can serve several models. Uploaded files are available through public download links.</p>
++        <form method="post" enctype="multipart/form-data" action="{{ route('firmware-manager.upload') }}">
++            @csrf
++            <label>Manufacturer
++                <select name="vendor" required>
++                    @foreach ($templates->keys() as $vendor)
++                        <option value="{{ $vendor }}" @selected(old('vendor') === $vendor)>{{ $vendor }}</option>
++                    @endforeach
++                </select>
++            </label>
++            <label>Version <input name="version" value="{{ old('version') }}" required maxlength="80"></label>
++            <label>Compatible models <input name="models" value="{{ old('models') }}" required placeholder="T73W, T74W" maxlength="2000"></label>
++            <label>Release notes or source URL <input type="url" name="source_url" value="{{ old('source_url') }}" maxlength="2048"></label>
++            <label>Firmware file <input type="file" name="firmware" required></label>
++            <button>Upload release</button>
++        </form>
++    </section>
++
++    <section>
++        <h2>Release catalog</h2>
++        <table>
++            <thead><tr><th>ID</th><th>Manufacturer</th><th>Version</th><th>Compatible models</th><th>File</th></tr></thead>
++            <tbody>
++                @forelse ($releases as $release)
++                    <tr>
++                        <td>{{ $release->id }}</td>
++                        <td>{{ $release->vendor }}</td>
++                        <td>
++                            {{ $release->version }}
++                            @if ($release->source_url)
++                                <a href="{{ $release->source_url }}">Source</a>
++                            @endif
++                        </td>
++                        <td>{{ implode(', ', \App\Services\Firmware\FirmwareCatalog::models($release)) }}</td>
++                        <td><a href="{{ route('firmware-manager.download', ['sha256' => $release->sha256, 'filename' => $release->filename]) }}">Download</a></td>
++                    </tr>
++                @empty
++                    <tr><td colspan="5">No releases uploaded.</td></tr>
++                @endforelse
++            </tbody>
++        </table>
++        @if ($releases->hasPages())
++            <p>
++                @if ($releases->previousPageUrl()) <a href="{{ $releases->previousPageUrl() }}">Previous page</a> @endif
++                @if ($releases->nextPageUrl()) <a href="{{ $releases->nextPageUrl() }}">Next page</a> @endif
++            </p>
++        @endif
++    </section>
++
++    <section>
++        <h2>Provisioning assignments</h2>
++        <p>Supported Yealink T-series devices use their detected or configured model. A MAC address sets an override for one device. Leave the MAC address empty to set a model default. Leave the release ID empty to remove an assignment.</p>
++        <form method="post" action="{{ route('firmware-manager.assign') }}">
++            @csrf
++            <label>Exact model <input name="model" value="{{ old('model') }}" required placeholder="T73W" maxlength="50"></label>
++            <label>Device MAC address <input name="mac" value="{{ old('mac') }}" placeholder="Optional"></label>
++            <label>Release ID <input name="release_id" value="{{ old('release_id') }}" type="number" min="1"></label>
++            <button>Save assignment</button>
++        </form>
++        <table>
++            <thead><tr><th>Applies to</th><th>Model</th><th>Release ID</th></tr></thead>
++            <tbody>
++                @foreach ($defaults as $assignment)
++                    <tr><td>Model default</td><td>{{ $assignment->model }}</td><td>{{ $assignment->release_id }}</td></tr>
++                @endforeach
++                @foreach ($overrides as $assignment)
++                    <tr><td>{{ $assignment->device_address }}</td><td>{{ $assignment->model }}</td><td>{{ $assignment->release_id }}</td></tr>
++                @endforeach
++                @if ($defaults->isEmpty() && $overrides->isEmpty())
++                    <tr><td colspan="3">No provisioning assignments.</td></tr>
++                @endif
++            </tbody>
++        </table>
++    </section>
++
++    <section>
++        <h2>Provisioning templates and firmware sources</h2>
++        <table>
++            <thead><tr><th>Manufacturer</th><th>Installed templates</th><th>Vendor resources</th></tr></thead>
++            <tbody>
++                @foreach ($templates as $vendor => $entries)
++                    <tr>
++                        <td>{{ $vendor }}</td>
++                        <td>{{ $entries->pluck('name')->implode(', ') }}</td>
++                        <td>@if (isset($sources[$vendor])) <a href="{{ $sources[$vendor] }}">Firmware and support</a> @endif</td>
++                    </tr>
++                @endforeach
++            </tbody>
++        </table>
++    </section>
++</main>
++</body>
++</html>
+diff --git a/routes/firmware-manager.php b/routes/firmware-manager.php
+new file mode 100644
+index 0000000..a0ffdc0
+--- /dev/null
++++ b/routes/firmware-manager.php
+@@ -0,0 +1,15 @@
++<?php
++
++use App\Http\Controllers\FirmwareManagerController;
++use Illuminate\Support\Facades\Route;
++
++Route::get('/phone-firmware/{sha256}/{filename}', [FirmwareManagerController::class, 'download'])
++    ->where(['sha256' => '[a-f0-9]{64}', 'filename' => '[a-zA-Z0-9][a-zA-Z0-9._-]{0,149}'])
++    ->name('firmware-manager.download');
++
++Route::middleware('auth')->prefix('firmware-manager')->name('firmware-manager.')->group(function () {
++    Route::get('/', [FirmwareManagerController::class, 'index'])->name('index');
++    Route::post('/upload', [FirmwareManagerController::class, 'upload'])->name('upload');
++    Route::post('/bulk', [FirmwareManagerController::class, 'bulk'])->name('bulk');
++    Route::post('/assign', [FirmwareManagerController::class, 'assign'])->name('assign');
++});
+diff --git a/routes/web.php b/routes/web.php
+index 75583e5..604ecab 100644
+--- a/routes/web.php
++++ b/routes/web.php
+@@ -513,2 +513,6 @@ Route::group(['middleware' => 'auth'], function () {
+ 
++// FSPBX_FIRMWARE_MANAGER_V1
++require __DIR__ . '/firmware-manager.php';
++// FSPBX_FIRMWARE_MANAGER_V1_END
++
+ // Auth::routes();
