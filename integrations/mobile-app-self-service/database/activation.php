@@ -71,6 +71,11 @@ try {
         'in_call_menu_discord_webhook'
     ] ?? '';
 
+    $validSupportEmail = filter_var(
+        trim($settings['in_call_menu_request_support_email'] ?? ''),
+        FILTER_VALIDATE_EMAIL
+    ) !== false;
+
     $price = $settings[
         'in_call_menu_mobile_monthly_price'
     ] ?? '';
@@ -120,6 +125,10 @@ try {
             . ($validWebhook ? 'CONFIGURED' : 'NOT CONFIGURED')
             . PHP_EOL;
 
+        echo "Support email: "
+            . ($validSupportEmail ? 'CONFIGURED' : 'NOT CONFIGURED')
+            . PHP_EOL;
+
         echo "Monthly price: "
             . ($validPrice ? '$' . $price : 'NOT CONFIGURED')
             . PHP_EOL;
@@ -131,10 +140,10 @@ try {
     if ($action === 'enable') {
 
         if (!$validCode || !$validPin ||
-            !$validWebhook || !$validPrice) {
+            (!$validWebhook && !$validSupportEmail) || !$validPrice) {
 
             throw new RuntimeException(
-                'Feature code, PIN, webhook or pricing is invalid.'
+                'Feature code, PIN, request destination or pricing is invalid.'
             );
         }
 

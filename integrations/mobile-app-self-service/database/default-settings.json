@@ -1,6 +1,15 @@
 [
     {
         "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_allow_missing_sip_identity",
+        "default_setting_name": "boolean",
+        "default_setting_value": "true",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Allow PIN-protected resets and support requests when SIP identity fields are absent"
+    },
+    {
+        "default_setting_category": "mobile_apps",
         "default_setting_subcategory": "in_call_menu_allow_other_extensions",
         "default_setting_name": "boolean",
         "default_setting_value": "true",
@@ -48,7 +57,7 @@
         "default_setting_category": "mobile_apps",
         "default_setting_subcategory": "in_call_menu_mobile_monthly_price",
         "default_setting_name": "text",
-        "default_setting_value": "",
+        "default_setting_value": "5.00",
         "default_setting_enabled": "true",
         "default_setting_order": "0",
         "default_setting_description": "Additional monthly mobile app subscription price"
@@ -57,7 +66,7 @@
         "default_setting_category": "mobile_apps",
         "default_setting_subcategory": "in_call_menu_mobile_password_reset",
         "default_setting_name": "text",
-        "default_setting_value": "",
+        "default_setting_value": "920383",
         "default_setting_enabled": "true",
         "default_setting_order": "0",
         "default_setting_description": "Mobile app password reset authorization PIN"
@@ -115,6 +124,15 @@
         "default_setting_enabled": "true",
         "default_setting_order": "0",
         "default_setting_description": "Duplicate subscription request cooldown"
+    },
+    {
+        "default_setting_category": "mobile_apps",
+        "default_setting_subcategory": "in_call_menu_request_support_email",
+        "default_setting_name": "text",
+        "default_setting_value": "",
+        "default_setting_enabled": "true",
+        "default_setting_order": "0",
+        "default_setting_description": "Support email for mobile app requests when Discord is not configured"
     },
     {
         "default_setting_category": "mobile_apps",

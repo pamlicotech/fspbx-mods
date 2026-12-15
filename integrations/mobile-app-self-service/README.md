@@ -78,18 +78,32 @@ Important settings include:
 
 - in_call_menu_enabled
 - in_call_menu_feature_code
+- in_call_menu_allow_missing_sip_identity
 - in_call_menu_mobile_password_reset
 - in_call_menu_password_reset_enabled
 - in_call_menu_subscription_request_enabled
 - in_call_menu_mobile_monthly_price
 - in_call_menu_discord_webhook
+- in_call_menu_request_support_email
 - in_call_menu_allow_other_extensions
 - in_call_menu_max_pin_attempts
 - in_call_menu_request_cooldown_minutes
 - in_call_menu_record_authorization_max_seconds
 
-The administrator must configure a valid authorization
-PIN, Discord webhook and monthly subscription price.
+The installer seeds a monthly price of $5.00 per extension. Set a unique
+authorization PIN before enabling password resets. The seeded legacy value
+`920383` is a placeholder and is rejected by the reset flow.
+
+Confirmed subscription requests go to the configured Discord webhook. Without
+a valid webhook, the system emails the request and recording to
+`in_call_menu_request_support_email`. The support email starts blank. Configure
+at least one request destination before global activation.
+
+With `in_call_menu_allow_missing_sip_identity` enabled, callers whose SIP username
+and realm are both absent can use PIN-protected resets and submit requests for
+support review. The menu checks the tenant and caller extension IDs. Support
+requests identify these callers as unverified and require administrator review.
+The setting supports per-domain overrides.
 
 The authorization PIN is stored in readable form in
 FSPBX Default Settings by design. Restrict administrator

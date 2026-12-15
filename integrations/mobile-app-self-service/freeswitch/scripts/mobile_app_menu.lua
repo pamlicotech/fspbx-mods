@@ -84,10 +84,19 @@ if get("sip_authorized") ~= "true"
     or not valid_uuid(domain)
     or not valid_uuid(caller_uuid)
     or not valid_uuid(call_uuid)
-    or not valid_extension(caller)
-    or target == nil
-    or realm == ""
-    or realm:lower() ~= domain_name:lower() then
+    or target == nil then
+
+    finish("access_denied")
+    return
+end
+
+local missing_sip_identity = caller == "" and realm == ""
+if missing_sip_identity then
+    caller = get("sip_from_user")
+end
+
+if not valid_extension(caller)
+    or (not missing_sip_identity and (realm == "" or realm:lower() ~= domain_name:lower())) then
 
     finish("access_denied")
     return
@@ -141,7 +150,7 @@ end
 local result = backend("status")
 
 if result.status == "extension_not_found" then
-    finish("invalid_extension")
+    finish(missing_sip_identity and "access_denied" or "invalid_extension")
     return
 end
 
@@ -163,33 +172,17 @@ if result.caller_uuid ~= caller_uuid
     return
 end
 
+if missing_sip_identity and result.allow_missing_sip_identity ~= true then
+    finish("access_denied")
+    return
+end
+
 if not result.menu_enabled then
     finish("disabled")
     return
 end
 
-play("welcome")
-
--- ACTIVE SUBSCRIPTION
-if result.status == "active" then
-
-    if caller == target then
-        play("active")
-    else
-        play("active_other")
-    end
-
-
-    if not result.reset_enabled then
-        finish("reset_disabled")
-        return
-    end
-
-    if not result.email_configured then
-        finish("no_email")
-        return
-    end
-
+local function reset_password()
     if digits("reset_menu", 1, 1, "[12]") ~= "1" then
         finish()
         return
@@ -229,6 +222,10 @@ if result.status == "active" then
             finish("access_denied")
             return
 
+        elseif missing_sip_identity then
+            finish("access_denied")
+            return
+
         elseif response.status == "reset_disabled" then
             finish("reset_disabled")
             return
@@ -245,6 +242,48 @@ if result.status == "active" then
 
     finish("access_denied")
     return
+end
+
+play("welcome")
+
+local support_request_only = missing_sip_identity
+    and result.status == "not_subscribed"
+
+if missing_sip_identity and not support_request_only then
+    if result.status ~= "active" then
+        finish(result.status == "inactive" and "inactive" or "service_error")
+        return
+    end
+
+    if not result.reset_enabled then
+        finish("reset_disabled")
+        return
+    end
+
+    return reset_password()
+end
+
+-- ACTIVE SUBSCRIPTION
+if result.status == "active" then
+
+    if caller == target then
+        play("active")
+    else
+        play("active_other")
+    end
+
+
+    if not result.reset_enabled then
+        finish("reset_disabled")
+        return
+    end
+
+    if not result.email_configured then
+        finish("no_email")
+        return
+    end
+
+    return reset_password()
 end
 
 -- INACTIVE SUBSCRIPTION
@@ -285,21 +324,18 @@ if not price or price < 0 or price > 10000 then
     return
 end
 
-if price and price >= 0 and price <= 10000 then
-    local ok = pcall(function()
-        session:set_tts_params("flite", "slt")
-        session:speak(
-            "The additional monthly charge is "
-            .. string.format("%.2f", price)
-            .. " dollars per extension."
-        )
-    end)
+local disclosed_price = string.format("%.2f", price)
+local price_audio = freeswitch.API():execute(
+    "say_string",
+    "en en CURRENCY PRONOUNCED " .. disclosed_price
+)
 
-    if not ok then
-        finish("service_error")
-        return
-    end
+if type(price_audio) ~= "string" or not price_audio:match("^file_string://.+") then
+    finish("service_error")
+    return
 end
+
+session:streamFile(price_audio)
 
 if digits("billing_confirm", 1, 1, "[12]") ~= "1" then
     finish()
@@ -308,7 +344,8 @@ end
 
 local prepared = backend(
     "request",
-    "prepare:" .. string.format("%.2f", price)
+    (support_request_only and "prepare-support:" or "prepare:")
+        .. disclosed_price
 )
 
 if prepared.status ~= "prepared"

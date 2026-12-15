@@ -99,6 +99,11 @@ done
 
 echo "Audio announcements available: $COUNT"
 
+PRICE_AUDIO="$(fs_cli -x 'say_string en en CURRENCY PRONOUNCED 5.00')"
+[[ "$PRICE_AUDIO" == file_string://* ]]
+
+echo "Currency announcements: AVAILABLE"
+
 fs_cli -x 'status'
 
 echo

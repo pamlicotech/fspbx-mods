@@ -6,6 +6,7 @@ use App\Models\DefaultSettings;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 
@@ -31,7 +32,8 @@ class SubscriptionRequestService
         string $domainUuid,
         $caller,
         $target,
-        string $disclosedPrice
+        string $disclosedPrice,
+        bool $supportOnly = false
     ): array {
         if (get_domain_setting(
                 'in_call_menu_enabled', $domainUuid
@@ -57,6 +59,7 @@ class SubscriptionRequestService
                 'caller' => $caller->extension_uuid,
                 'target' => $target->extension_uuid,
                 'price' => $price,
+                'support_only' => $supportOnly,
             ],
             600
         );
@@ -149,13 +152,16 @@ class SubscriptionRequestService
             'true'
         )->value('default_setting_value');
 
-        if (
-            !$url ||
-            !preg_match(
-                '~^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$~D',
-                $url
-            )
-        ) {
+        $useDiscord = is_string($url) && preg_match(
+            '~^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$~D',
+            $url
+        );
+        $email = $useDiscord ? '' : trim((string) get_domain_setting(
+            'in_call_menu_request_support_email',
+            $domainUuid
+        ));
+
+        if (!$useDiscord && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
             return 'request_failed';
         }
 
@@ -208,13 +214,9 @@ class SubscriptionRequestService
                 ($caller->directory_last_name ?? '')
             );
 
-            $price = trim((string) get_domain_setting(
-                'in_call_menu_mobile_monthly_price',
-                $domainUuid
-            ));
-
             $priceText = '$' . $binding['price'] . '/month';
 
+            $supportOnly = ($binding['support_only'] ?? false) === true;
             $fields = [
                 ['Customer', $company],
                 ['Requested Extension', $target->extension],
@@ -225,41 +227,16 @@ class SubscriptionRequestService
                 ['Recorded Authorization', 'Attached for review'],
                 ['Request Status', 'Pending approval'],
                 ['Billing Authority', 'Caller confirmed; verify recording'],
-                ['Request Source', 'Telephone mobile app menu'],
+                ['Request Source', $supportOnly
+                    ? 'Telephone mobile app menu (SIP caller identity unverified)'
+                    : 'Telephone mobile app menu'],
                 ['Request ID', $recordingId],
             ];
 
-            $embedFields = [];
-
-            foreach ($fields as [$name, $value]) {
-                $embedFields[] = [
-                    'name' => $name,
-                    'value' => Str::limit(
-                        (string) $value,
-                        1000,
-                        ''
-                    ) ?: 'Not configured',
-                    'inline' => true,
-                ];
-            }
-
-            $payload = [
-                'username' => 'Pamlico Tech PBX Support',
-                'allowed_mentions' => [
-                    'parse' => [],
-                ],
-                'embeds' => [[
-                    'title' => 'Mobile App Activation Request',
-                    'description' =>
-                        'Review the recorded billing authorization and verify approval before activating mobile app access.',
-                    'color' => 3447003,
-                    'fields' => $embedFields,
-                    'timestamp' => now()->toIso8601String(),
-                    'footer' => [
-                        'text' => 'Pamlico Tech Solutions | FSPBX',
-                    ],
-                ]],
-            ];
+            $title = $supportOnly ? 'Mobile App Support Request' : 'Mobile App Activation Request';
+            $description = $supportOnly
+                ? 'Verify the caller independently and review the recording before approving mobile app access.'
+                : 'Review the recorded billing authorization and verify approval before activating mobile app access.';
 
             if (!Cache::store('redis')->forget($bindingKey)) {
                 return 'access_denied';
@@ -276,32 +253,68 @@ class SubscriptionRequestService
 
             RateLimiter::hit($key, $cooldown * 60);
 
-            $response = Http::timeout(25)
-                ->withOptions([
-                    'allow_redirects' => false,
-                ])
-                ->attach(
-                    'files[0]',
-                    $audio,
-                    'billing-authorization.wav',
-                    ['Content-Type' => 'audio/wav']
-                )
-                ->post($url . '?wait=true', [
-                    'payload_json' => json_encode($payload),
-                ]);
+            if ($useDiscord) {
+                $embedFields = [];
 
-            if (!$response->successful()
-                || !$response->json('id')
-                || !$response->json('attachments.0.id')) {
-                logger()->warning(
-                    'Mobile app Discord request failed',
-                    [
-                        'http_status' => $response->status(),
-                        'domain_uuid' => $domainUuid,
-                        'request_id' => $recordingId,
-                    ]
-                );
+                foreach ($fields as [$name, $value]) {
+                    $embedFields[] = [
+                        'name' => $name,
+                        'value' => Str::limit(
+                            (string) $value,
+                            1000,
+                            ''
+                        ) ?: 'Not configured',
+                        'inline' => true,
+                    ];
+                }
 
+                $payload = [
+                    'username' => 'Pamlico Tech PBX Support',
+                    'allowed_mentions' => [
+                        'parse' => [],
+                    ],
+                    'embeds' => [[
+                        'title' => $title,
+                        'description' => $description,
+                        'color' => 3447003,
+                        'fields' => $embedFields,
+                        'timestamp' => now()->toIso8601String(),
+                        'footer' => [
+                            'text' => 'Pamlico Tech Solutions | FSPBX',
+                        ],
+                    ]],
+                ];
+
+                $response = Http::timeout(25)
+                    ->withOptions([
+                        'allow_redirects' => false,
+                    ])
+                    ->attach(
+                        'files[0]',
+                        $audio,
+                        'billing-authorization.wav',
+                        ['Content-Type' => 'audio/wav']
+                    )
+                    ->post($url . '?wait=true', [
+                        'payload_json' => json_encode($payload),
+                    ]);
+
+                if (!$response->successful()
+                    || !$response->json('id')
+                    || !$response->json('attachments.0.id')) {
+                    logger()->warning(
+                        'Mobile app Discord request failed',
+                        [
+                            'http_status' => $response->status(),
+                            'domain_uuid' => $domainUuid,
+                            'request_id' => $recordingId,
+                        ]
+                    );
+
+                    return 'request_failed';
+                }
+
+            } elseif (!$this->sendSupportEmail($email, $title, $description, $fields, $audio)) {
                 return 'request_failed';
             }
 
@@ -335,4 +348,23 @@ class SubscriptionRequestService
             $lock->release();
         }
     }
+    private function sendSupportEmail(
+        string $email,
+        string $title,
+        string $description,
+        array $fields,
+        string $audio
+    ): bool {
+        $body = $description . "\n\n" . implode("\n", array_map(
+            fn (array $field) => $field[0] . ': ' . $field[1],
+            $fields
+        ));
+
+        return Mail::raw($body, function ($message) use ($email, $title, $audio) {
+            $message->to($email)
+                ->subject($title)
+                ->attachData($audio, 'billing-authorization.wav', ['mime' => 'audio/wav']);
+        }) !== null;
+    }
+
 }

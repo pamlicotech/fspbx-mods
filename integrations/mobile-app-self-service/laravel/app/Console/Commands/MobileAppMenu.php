@@ -59,6 +59,24 @@ class MobileAppMenu extends Command
                 return $this->result('access_denied');
             }
 
+            if (
+                $callerNumber !== $targetNumber &&
+                get_domain_setting(
+                    'in_call_menu_allow_other_extensions',
+                    $domainUuid
+                ) !== 'true'
+            ) {
+                return $this->result('access_denied');
+            }
+
+            if ($this->argument('action') === 'reset') {
+                $denial = $this->authorizePasswordReset($domainUuid, $caller);
+
+                if ($denial !== null) {
+                    return $denial;
+                }
+            }
+
             $target = Extensions::query()
                 ->where('domain_uuid', $domainUuid)
                 ->where('extension', $targetNumber)
@@ -74,16 +92,6 @@ class MobileAppMenu extends Command
 
             if ($target->suspended) {
                 return $this->result('extension_suspended');
-            }
-
-            if (
-                $callerNumber !== $targetNumber &&
-                get_domain_setting(
-                    'in_call_menu_allow_other_extensions',
-                    $domainUuid
-                ) !== 'true'
-            ) {
-                return $this->result('access_denied');
             }
 
             $mobile = MobileAppUsers::query()
@@ -121,14 +129,17 @@ class MobileAppMenu extends Command
 
                 $recordingId = trim((string) fgets(STDIN, 128));
 
-                if (str_starts_with($recordingId, 'prepare:')) {
+                $supportOnly = str_starts_with($recordingId, 'prepare-support:');
+
+                if ($supportOnly || str_starts_with($recordingId, 'prepare:')) {
                     $prepared = app(
                         \App\Services\MobileApp\SubscriptionRequestService::class
                     )->prepare(
                         $domainUuid,
                         $caller,
                         $target,
-                        substr($recordingId, 8)
+                        substr($recordingId, $supportOnly ? 16 : 8),
+                        $supportOnly
                     );
 
                     return $this->result(
@@ -163,6 +174,10 @@ class MobileAppMenu extends Command
                 'email_configured' => $emailConfigured,
                 'menu_enabled' => get_domain_setting(
                     'in_call_menu_enabled',
+                    $domainUuid
+                ) === 'true',
+                'allow_missing_sip_identity' => get_domain_setting(
+                    'in_call_menu_allow_missing_sip_identity',
                     $domainUuid
                 ) === 'true',
                 'reset_enabled' => get_domain_setting(
@@ -200,13 +215,8 @@ class MobileAppMenu extends Command
     }
 
 
-    protected function resetMobilePassword(
-        string $domainUuid,
-        $caller,
-        $target,
-        $mobile,
-        bool $emailConfigured
-    ): int {
+    protected function authorizePasswordReset(string $domainUuid, $caller): ?int
+    {
         if (
             get_domain_setting(
                 'in_call_menu_enabled',
@@ -218,19 +228,6 @@ class MobileAppMenu extends Command
             ) !== 'true'
         ) {
             return $this->result('reset_disabled');
-        }
-
-        if (
-            !$mobile ||
-            (int) $mobile->status !== 1 ||
-            empty($mobile->org_id) ||
-            empty($mobile->user_id)
-        ) {
-            return $this->result('not_active');
-        }
-
-        if (!$emailConfigured) {
-            return $this->result('no_email');
         }
 
         $configuredPin = (string) get_domain_setting(
@@ -283,7 +280,6 @@ class MobileAppMenu extends Command
                 logger()->warning('Mobile app reset PIN rejected', [
                     'domain_uuid' => $domainUuid,
                     'caller_uuid' => $caller->extension_uuid,
-                    'target_uuid' => $target->extension_uuid,
                 ]);
 
                 return $this->result('invalid_pin');
@@ -292,6 +288,29 @@ class MobileAppMenu extends Command
             RateLimiter::clear($attemptKey);
         } finally {
             $lock->release();
+        }
+
+        return null;
+    }
+
+    protected function resetMobilePassword(
+        string $domainUuid,
+        $caller,
+        $target,
+        $mobile,
+        bool $emailConfigured
+    ): int {
+        if (
+            !$mobile ||
+            (int) $mobile->status !== 1 ||
+            empty($mobile->org_id) ||
+            empty($mobile->user_id)
+        ) {
+            return $this->result('not_active');
+        }
+
+        if (!$emailConfigured) {
+            return $this->result('no_email');
         }
 
         $resetKey = 'mobile-app-reset:' .
